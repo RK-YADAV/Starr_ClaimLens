@@ -164,3 +164,38 @@ python -m pytest -q --cov=copilot --cov=eval --cov-report=term-missing
 Tests cover Decimal policy arithmetic, citations, unresolved-policy safety, URL allowlisting, SOAP mock idempotency, SQLite audit append-only behavior, extraction/classification helpers, worker filename/date/duplicate helpers, workbench auth/actions/path safety, eval/runtime separation, conversion of the actual root gold/index schemas (including invalid-pack errors), metric scoring, and eval API/status response contracts. Dependencies are declared in `pyproject.toml`; OCR libraries are optional extras and the OS Tesseract executable/language packs must be installed separately.
 
 See [CHANGELOG.md](CHANGELOG.md). The implementation intentionally leaves the unprovided 23 Dec change request unimplemented rather than guessing its claim type or co-pay rule.
+
+## Multi-Agent Claim Workflow (English & Hindi)
+
+The repository includes a local-first OCR layer, an LLM settlement handoff layer, and a 4-agent workflow (`copilot/agents/`) inspired by `alisoliman/insurance-multi-agent` for English and Hindi health claims:
+
+- **OCR Layer (`copilot/ocr.py`)**: Extracts text, word-level confidence, and quality bands from PDFs (`pymupdf` + `pytesseract` fallback + `pdftotext` CLI) and images (`pytesseract` + optional OpenCV preprocessing).
+- **LLM Handoff (`copilot/llm_handoff.py`)**: Packages extracted claim fields, bill lines, OCR excerpts, policy wording, and deterministic `Decimal`-only rule-engine outputs for LLM settlement reasoning (`LLM_MODE=disabled` by default, or `LLM_MODE=ollama`).
+- **Multi-Agent Orchestrator (`copilot/agents/`)**:
+  1. `ClaimAssessorAgent` — aggregates OCR text, detects `en` / `hi` (Devanagari) scripts, and extracts structured claim facts.
+  2. `PolicyCheckerAgent` — retrieves relevant EN/HI policy clauses via the offline TF-IDF `PolicyRetriever` (`copilot/agents/policy_rag.py`) and runs deterministic adjudication.
+  3. `RiskAnalystAgent` — flags `total_mismatch`, `name_age_mismatch`, `impossible_dates`, `ocr_no_text`, and `low_ocr_confidence`.
+  4. `CommunicationAgent` — drafts bilingual (`en` + `hi`) settlement / query notices.
+
+### Running the Multi-Agent & Batch Scripts
+
+```bash
+# Run the 4-agent workflow across all claims (outputs JSON report)
+.venv/bin/python scripts/run_multi_agent.py --output data/multi_agent_results.json
+
+# Run on a single claim with Hindi primary notice
+.venv/bin/python scripts/run_multi_agent.py --claim CLM001 --language hi
+
+# Run OCR + fact extraction + LLM handoff batch script
+.venv/bin/python scripts/run_ocr_llm_batch.py --output data/ocr_llm_results.json
+```
+
+### Access & API Keys Needed
+
+- **Current local-first setup (no API keys required):**
+  - Runs completely offline with `LLM_MODE=disabled` (default) or with a local Ollama instance (`LLM_MODE=ollama`, `LLM_BASE_URL=http://localhost:11434`, `LLM_MODEL=<model>`).
+  - For scanned PDFs/images, install the OCR extras (`pip install -e ".[ocr]"`) and ensure the `tesseract` binary (with `eng` and `hin` traineddata) is available on `PATH`.
+- **If you later switch to cloud multimodal AI (like `alisoliman/insurance-multi-agent`):**
+  - **Azure OpenAI**: `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, and your deployed model name (e.g., GPT-4o / GPT-4.1) — or **OpenAI**: `OPENAI_API_KEY`.
+  - **GitHub push access**: Personal access token / SSH key (or authenticated Git credential manager) for `https://github.com/RK-YADAV/Starr_ClaimLens`.
+
