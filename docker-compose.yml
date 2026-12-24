@@ -1,0 +1,60 @@
+services:
+  app:
+    image: starr-claims-copilot:local
+    build: .
+    environment:
+      APP_ENV: local
+      DATA_REGION: IN
+      DATA_DIR: /data
+      PUBLIC_API_BASE_URL: http://127.0.0.1:8000
+      EVAL_HOOK_ENABLED: ${EVAL_HOOK_ENABLED:-false}
+      EVAL_FILE_BASE_URL: http://127.0.0.1:8765
+      EVAL_FILE_ALLOWED_HOSTS: 127.0.0.1,localhost
+      EVAL_FILE_INTERNAL_BASE_URL: http://file-server:8765
+      EVAL_FILE_INTERNAL_ALLOWED_HOSTS: file-server
+      SOAP_MODE: mock
+      LLM_MODE: disabled
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_BOOTSTRAP_PASSWORD: ${ADMIN_BOOTSTRAP_PASSWORD:-}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-true}
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${APP_PORT:-8000}:8000"
+    volumes:
+      - claims-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    depends_on:
+      file-server:
+        condition: service_healthy
+    restart: unless-stopped
+
+  file-server:
+    image: starr-claims-copilot:local
+    build: .
+    command: ["python", "scripts/serve_eval_files.py", "--root", "/pack/claims", "--host", "0.0.0.0", "--port", "8765"]
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./claims:/pack/claims:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; s=socket.create_connection(('127.0.0.1',8765),timeout=3); s.close()"
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  claims-data:

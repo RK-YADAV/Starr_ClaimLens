@@ -1,0 +1,4 @@
+eval_hook_enabled: false
+llm_enabled: false
+soap_mode: mock
+shadow_recommendations_only: true

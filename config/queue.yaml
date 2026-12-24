@@ -1,0 +1,4 @@
+worker_concurrency: 1
+max_attempts: 3
+initial_backoff_seconds: 1
+max_backoff_seconds: 30
