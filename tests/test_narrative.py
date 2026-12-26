@@ -32,6 +32,7 @@ def test_build_narrative_structure():
         "policy": {"plan": "family", "version": "family/v1"},
     }
     narr = build_narrative("CLM007", "STH2401221", result, details)
+    assert narr["generation_source"] == "python_template"
     assert len(narr["executive"]["paragraphs"]) == 4
     assert len(narr["checks"]) == 12
     assert "en" in narr["notice"] and "hi" in narr["notice"]

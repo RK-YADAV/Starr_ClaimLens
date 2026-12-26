@@ -61,17 +61,35 @@ def test_policy_pdf_chunks_preserve_section_page_and_token_budget():
 
 
 def test_policy_pdf_is_extracted_and_chunked_locally(tmp_path):
-    import pymupdf as fitz
-
     path = tmp_path / "policy.pdf"
-    document = fitz.open()
-    page = document.new_page()
-    page.insert_textbox(
-        (50, 50, 550, 750),
-        "Section 3.1 Room Rent\n" + " ".join(["room allowance applies"] * 100),
+
+    text_lines = ["Section 3.1 Room Rent"] + ["room allowance applies"] * 100
+    stream = "BT /F1 12 Tf 50 750 Td 18 TL "
+    for line in text_lines:
+        safe = line.replace(chr(92), chr(92)*2).replace("(", chr(92)+"(").replace(")", chr(92)+")")
+        stream += f"({safe}) Tj T* "
+    stream += "ET"
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Length {len(stream.encode("ascii"))} >>\nstream\n{stream}\nendstream",
+    ]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, start=1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{index} 0 obj\n{obj}\nendobj\n".encode("ascii"))
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    pdf.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii")
     )
-    document.save(path)
-    document.close()
+    path.write_bytes(pdf)
 
     from copilot.agents.policy_rag import chunk_policy_pdf
 
@@ -176,6 +194,8 @@ def test_multi_agent_orchestrator_end_to_end():
     assert "low_ocr_confidence" in flag_codes
     assert "en" in result.communication and "hi" in result.communication
     assert result.communication["primary"] == result.communication["hi"]
+    assert result.communication["generation_source"] == "python_template"
+    assert result.extraction_details["adjudication_payload"]["decision"] == result.decision.decision
     assert [entry.agent for entry in result.trace] == [
         "claim_assessor",
         "policy_checker",

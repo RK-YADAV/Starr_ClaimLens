@@ -5,7 +5,7 @@
 **Deadline:** Submission by Sunday 27 Dec 2026, 11:59 PM IST
 **Hard date:** Change request released 23 Dec 2026, 10:00 AM. Do not implement the new claim type or co-pay rule before release.
 
-> **Architecture update:** This older implementation guide is superseded wherever it conflicts with [PROPOSAL_ARCHITECTURE.md](./PROPOSAL_ARCHITECTURE.md). Claim flows use PyMuPDF first and only the approved `gpt-4.1-mini` / `text-embedding-3-small` Foundry deployments. Do not use Ollama, external web search, or a separate Form Recognizer/Document Intelligence resource.
+> **Architecture update:** This older implementation guide is superseded wherever it conflicts with [PROPOSAL_ARCHITECTURE.md](./PROPOSAL_ARCHITECTURE.md). Claim flows use `pypdfium2` for local PDF handling, RapidOCR before optional `gpt-4.1-mini` vision on weak pages, and only the approved `gpt-4.1-mini` / `text-embedding-3-small` Foundry deployments. Do not use Ollama, external web search, or a separate Form Recognizer/Document Intelligence resource.
 
 ---
 
@@ -27,7 +27,7 @@ The default development, test, and demonstration profile runs locally with Docke
 |---|---|---|
 | Relational database and durable queue | Compose-managed PostgreSQL on the private Compose network | `DATABASE_URL` is configurable; do not substitute a public database endpoint |
 | Original files and page images | Compose-managed MinIO on the private Compose network, or a local filesystem adapter for unit tests | `OBJECT_STORE_ENDPOINT` and bucket are configurable; deployment owner supplies an India-resident endpoint |
-| OCR and image processing | PyMuPDF for clean digital PDFs; only flagged pages use the approved vision extractor when Foundry is configured | Never send clean digital pages to a model; unreadable pages remain unresolved if no approved extractor is available |
+| OCR and image processing | `pypdfium2` for PDF text/rendering, then local RapidOCR; only still-weak pages may use the approved vision extractor | Never send clean digital pages to a model; unreadable pages remain unresolved if no approved extractor is available |
 | LLM assistance | `gpt-4.1-mini` only for flagged-page visual extraction and post-adjudication English/Hindi notices/explanations | `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` are environment/secret-manager values; no adjudication or arithmetic is delegated |
 | Policy retrieval | Local section/page-preserving TF-IDF retrieval, optionally hybridized with `text-embedding-3-small` | Keep exact citation metadata bound to each vector; do not embed or send whole PDFs |
 | SOAP core | Local mock SOAP server implementing the required WSDL/operations and deterministic fixtures | `SOAP_WSDL_URL` and `SOAP_ENDPOINT` are placeholders. The real insurer URL and credentials are supplied by the deployment owner and must be explicitly opted into |
@@ -176,7 +176,7 @@ Complete each phase to its acceptance criteria before starting the next. Commit 
 
 ## 3. Phase A: Foundations
 
-**A1. Project scaffold.** Create the layout in section 1. Use Python 3.12. Dependencies in `pyproject.toml`: `fastapi`, `uvicorn`, `sqlalchemy`, `alembic`, `psycopg[binary]`, `pydantic`, `pydantic-settings`, `pyyaml`, `zeep`, `pymupdf`, `httpx`, `pytest`, and `jinja2` as required by selected components. PyMuPDF is a runtime dependency; no Tesseract/OCR service is required.
+**A1. Project scaffold.** Create the layout in section 1. Use Python 3.12. Dependencies in `pyproject.toml` include the selected API, database, policy, PDFium, RapidOCR, and test packages. `pypdfium2` handles PDF text/rendering; RapidOCR is the local OCR engine.
 
 Use pinned, compatible versions and a lock file. Add `python-multipart` for upload routes, `argon2-cffi` for password hashing, and the project's chosen migration/test dependencies where needed. Store credentials only in environment variables or the deployment secret manager.
 
@@ -217,7 +217,7 @@ On accept: create or version the `claim` row with status `queued`, stream each f
 Duplicate handling: if the same SHA-256 already exists within the same claim, skip it and record `duplicate_file_in_claim` on the claim. The file is not processed twice.
 
 **B2. Render (`pipeline/render.py`).**
-- PDFs: rasterise each page at 200 DPI with PyMuPDF. If a page contains an embedded text layer, also store that text and mark the page `has_text_layer`.
+- PDFs: use `pypdfium2` to read embedded text first and render only pages that fail the local text-quality gate. Mark pages with embedded text as `has_text_layer`.
 - Images: load with Pillow and apply EXIF orientation.
 - Rotation: preserve the PDF page rotation and flag image-only/low-text pages for the configured visual extractor; do not introduce a separate OCR service.
 - Deskew: estimate skew with a Hough transform on the binarised page. Rotate to correct residual skew.
@@ -226,9 +226,9 @@ Duplicate handling: if the same SHA-256 already exists within the same claim, sk
 
 Acceptance tests in `tests/unit/test_quality.py`: a synthetic sharp image scores at least 80; a Gaussian-blurred version scores below 60; a 15-degree skewed image scores below 40 on the skew component; a 90-degree rotated input is corrected before scoring.
 
-**B3. Extraction (`copilot/ocr.py`).** Use PyMuPDF on clean digital pages, retaining exact page, line, and bounding-box provenance. Render only scanned, table-heavy, form-like, low-text, or low-quality pages to images and send them to the `gpt-4.1-mini` vision deployment through `Tier2Extractor`, in batches of at most five pages. Require strict structured JSON; if Foundry is unavailable, mark those pages for review without invoking another OCR model or fabricating text.
+**B3. Extraction (`copilot/ocr.py`).** Use `pypdfium2` for embedded text and page/line provenance. On scanned, table-heavy, form-like, low-text, or low-quality pages, run RapidOCR locally first. Only pages that remain weak may use configured `gpt-4.1-mini` vision through `Tier2Extractor`, in bounded batches. Require strict structured JSON; if Foundry is unavailable, mark unresolved pages for review without fabricating text. Keep the extractor interface open for approved backends such as Content Understanding or Docling.
 
-**B4. Classification (`pipeline/classify.py`).** Rule first: keyword sets per document type (for example "Total", "GST", "Bill No" for `bill`; "Discharge", "Diagnosis", "Date of Discharge" for `discharge`; "Rx", "Tab", "Dose" for `prescription`; "Aadhaar", "PAN", "Passport", "Date of Birth" for `id`). If the rules yield a single type with at least 3 keyword hits, accept. Otherwise call the LLM provider with the OCR text and require JSON output `{"type": "...", "handwritten": true|false, "confidence": 0 to 1}`. Labels allowed: `bill`, `discharge`, `prescription`, `id`, `other`. A page with `handwritten: true` gets the `handwritten` flag, and its fields are capped at `needs_review`.
+**B4. Classification (`pipeline/classify.py`).** Use deterministic keyword/rule classification per document type (for example "Total", "GST", "Bill No" for `bill`; "Discharge", "Diagnosis", "Date of Discharge" for `discharge`; "Rx", "Tab", "Dose" for `prescription`; "Aadhaar", "PAN", "Passport", "Date of Birth" for `id`). If rules do not resolve a unique type, mark it for review; do not send OCR text to a model for classification. Labels allowed: `bill`, `discharge`, `prescription`, `id`, `other`. Handwritten or otherwise low-confidence pages remain reviewable.
 
 Acceptance: a fixture set of 10 labelled pages from the claims pack achieves at least 85% classification accuracy. Record the result in `eval/reports`.
 
@@ -423,7 +423,7 @@ Acceptance: the eval report shows no unexplained decision changes on existing go
 
 `GET /healthz` returns `200` only when the database and selected object-store backend are reachable. Include readiness for the worker and local SOAP mock in an operations/readiness endpoint, but do not make a missing optional local LLM fail health. `docker compose up --build` must work from a clean clone after the documented local placeholders are copied/configured. Provide a one-command shutdown, and document how to preserve or remove local test volumes without deleting user claim data accidentally.
 
-**I2. README.** Document: purpose, architecture summary, local prerequisites (Python/PyMuPDF or Docker Compose; no model credentials required to start), setup/teardown steps, environment variables (names and purpose; no real values), how to bootstrap the first local admin safely, how to run tests, how to run the local eval harness, how to enable the eval hook, how to select the local SOAP mock, data residency statement, local-only credential warning, known limitations (including tamper detection and visual-extraction quality), and the CHANGELOG link. State clearly that the mock SOAP response is simulated and is not evidence of delivery to the real core.
+**I2. README.** Document: purpose, architecture summary, local prerequisites (`pypdfium2`/RapidOCR or Docker Compose; no model credentials required to start), setup/teardown steps, environment variables (names and purpose; no real values), how to bootstrap the first local admin safely, how to run tests, how to run the local eval harness, how to enable the eval hook, how to select the local SOAP mock, data residency statement, local-only credential warning, known limitations (including tamper detection and visual-extraction quality), and the CHANGELOG link. State clearly that the mock SOAP response is simulated and is not evidence of delivery to the real core.
 
 **I3. Final checks.** Run in this order and fix any failure before continuing:
 

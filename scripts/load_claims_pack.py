@@ -72,6 +72,8 @@ def load_pack(claim_ids: list[str] | None = None, replace: bool = False) -> None
                             {
                                 "page": p.page,
                                 "text": p.text,
+                                "method": p.method,
+                                "confidence": p.confidence,
                                 "line_provenance": p.line_provenance,
                             }
                             for p in ocr_doc.pages

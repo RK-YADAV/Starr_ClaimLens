@@ -1,5 +1,7 @@
 # Starr ClaimLens — Model Selection, Cost Analysis & Architecture Improvement Roadmap (v2)
 
+> **Superseded historical report:** Its project, quota, OCR, and model recommendations are not current. Do not implement its references to other Foundry projects or models. The active architecture is [PROPOSAL_ARCHITECTURE.md](PROPOSAL_ARCHITECTURE.md): pypdfium2 + RapidOCR, `gpt-4.1-mini` for weak-page vision and post-adjudication language, and `text-embedding-3-small` for hybrid policy retrieval.
+
 **Prepared for:** India AI Open · Round 2 (Forward Deployed Engineer · Scale)  
 **Date:** December 25, 2026  
 **Source:** Microsoft Foundry Catalog, Model Leaderboard, Compare Models & Azure OpenAI Pricing (South India)  

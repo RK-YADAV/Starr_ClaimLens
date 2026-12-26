@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from copilot import database
+from copilot.llm_handoff import LLMClient, hand_over_to_llm
 from copilot.models import AdjudicationPayload, ClaimFacts, Decision, EVAL_FLAGS
 from copilot.pipeline import extract_facts
 from copilot.plan_rules import adjudicate_plan, plan_for_name
@@ -163,21 +164,29 @@ def _date_flags(fields: dict[str, Any], bills: list[dict[str, Any]], file_ids: l
     return out
 
 
-def evaluate_claim(
+def extract_claim_facts(
+    documents: list[dict[str, Any]],
+    hashes: list[str],
+) -> tuple[ClaimFacts, dict[str, Any], list[str]]:
+    if os.getenv("EXTRACTOR", "structured").strip().casefold() == "legacy":
+        return extract_facts(documents, hashes)
+    return extract_claim(documents, hashes)
+
+
+def evaluate_extracted_claim(
     claim_id: str,
     policy_number: str,
     documents: list[dict[str, Any]],
     hashes: list[str],
+    facts: ClaimFacts,
+    details: dict[str, Any],
+    reasons: list[str],
     files: list[dict[str, Any]] | None = None,
     record_fingerprints: bool = True,
+    load_core_policy: bool = True,
+    llm_client: LLMClient | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], Decision]:
-    extractor_mode = os.getenv("EXTRACTOR", "structured").strip().casefold()
-    if extractor_mode == "legacy":
-        facts, details, reasons = extract_facts(documents, hashes)
-    else:
-        facts, details, reasons = extract_claim(documents, hashes)
-
-    core_policy = apply_core_policy(facts, policy_number)
+    core_policy = apply_core_policy(facts, policy_number) if load_core_policy else None
     if core_policy is not None:
         details["core_policy"] = core_policy
 
@@ -198,8 +207,12 @@ def evaluate_claim(
 
     # Duplicate bills (within claim, across claims, exact sha256)
     dup_within = details.get("duplicate_bills_within_claim") or []
-    dup_hashes = _collect_duplicate_hashes(claim_id, hashes)
-    cross_fps = _record_bill_fingerprints(claim_id, details.get("bills") or []) if record_fingerprints else []
+    dup_hashes = _collect_duplicate_hashes(claim_id, hashes) if record_fingerprints else []
+    cross_fps = (
+        _record_bill_fingerprints(claim_id, details.get("bills") or [])
+        if record_fingerprints
+        else []
+    )
     if dup_within:
         flags.append({
             "check_id": "duplicate_bill",
@@ -325,9 +338,36 @@ def evaluate_claim(
         "fields": result_fields,
         "fraud_flags": fraud_flags,
     }
-    details["adjudication_payload"] = AdjudicationPayload.from_decision(
+    adjudication_payload = AdjudicationPayload.from_decision(
         decision,
         fraud_flags=fraud_flags,
         citations=filtered_citations,
-    ).as_dict()
+    )
+    details["adjudication_payload"] = adjudication_payload.as_dict()
+    details["llm_handoff"] = hand_over_to_llm(
+        adjudication_payload,
+        client=llm_client,
+    )
     return result, details, decision
+
+
+def evaluate_claim(
+    claim_id: str,
+    policy_number: str,
+    documents: list[dict[str, Any]],
+    hashes: list[str],
+    files: list[dict[str, Any]] | None = None,
+    record_fingerprints: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any], Decision]:
+    facts, details, reasons = extract_claim_facts(documents, hashes)
+    return evaluate_extracted_claim(
+        claim_id,
+        policy_number,
+        documents,
+        hashes,
+        facts,
+        details,
+        reasons,
+        files=files,
+        record_fingerprints=record_fingerprints,
+    )

@@ -22,6 +22,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from copilot import database, soap
 from copilot import auth
 from copilot.agents.chatbot import ClaimChatbotAgent
+from copilot.agents.context import build_claim_context
+from copilot.agents.sources import narrative_view
+from copilot.llm_handoff import hand_over_to_llm, payload_from_claim
 from copilot.ingestion import IntakeError, validate_file_url
 from copilot.models import FIELD_NAMES
 from copilot.pipeline import extract_document_with_ocr, extract_facts
@@ -379,6 +382,8 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
                     {
                         "page": p.page,
                         "text": p.text,
+                        "method": p.method,
+                        "confidence": p.confidence,
                         "line_provenance": p.line_provenance,
                     }
                     for p in ocr_doc.pages
@@ -466,9 +471,17 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
     }
 
 
+class ClaimChatTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=2000)
+
+
 class ClaimChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=1, max_length=1000)
+    history: list[ClaimChatTurn] = Field(default_factory=list, max_length=6)
+    language: Literal["auto", "en", "hi"] = "auto"
 
 
 @app.post("/workbench/claims/{claim_id}/chat")
@@ -480,57 +493,72 @@ def workbench_claim_chat(
     user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
 ) -> dict[str, Any]:
     auth.require_csrf(request, user, x_csrf_token)
+    if not database.claim_record(claim_id):
+        raise HTTPException(404, "claim_not_found")
+    try:
+        claim_context = build_claim_context(
+            claim_id,
+            audience="officer",
+            language=body.language,
+        )
+    except ValueError as exc:
+        if str(exc).startswith("claim_not_found:"):
+            raise HTTPException(404, "claim_not_found") from exc
+        raise
+    reply = ClaimChatbotAgent().answer(
+        claim_context,
+        body.question,
+        history=[turn.model_dump() for turn in body.history],
+        language=body.language,
+    )
+    return {"claim_id": claim_id, **reply}
+
+
+@app.post("/workbench/claims/{claim_id}/generate-summary")
+def workbench_generate_claim_summary(
+    request: Request,
+    claim_id: str,
+    x_csrf_token: str | None = Header(default=None),
+    user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
+) -> dict[str, Any]:
+    auth.require_csrf(request, user, x_csrf_token)
     row = database.claim_record(claim_id)
     if not row:
         raise HTTPException(404, "claim_not_found")
     result = _result_from_row(row) or {}
     details = json.loads(row["details_json"]) if row.get("details_json") else {}
+    payload = payload_from_claim(result, details)
+    handoff = hand_over_to_llm(payload)
+    details["adjudication_payload"] = payload.as_dict()
+    details["llm_handoff"] = handoff
     db = database.connect()
     try:
-        stored_docs = [
-            {
-                "file_id": r["file_id"],
-                "filename": r["filename"],
-                "classification": r["classification"],
-                "page_count": r["page_count"],
-                "char_count": len((r["text_content"] or "").strip()),
-                "excerpt": (r["text_content"] or "")[:600],
-            }
-            for r in db.execute(
-                "SELECT file_id, filename, classification, page_count, text_content FROM stored_files WHERE claim_id = ?",
-                (claim_id,),
-            ).fetchall()
-        ]
+        db.execute(
+            "UPDATE claims SET details_json = ?, updated_at = ? WHERE claim_id = ?",
+            (json.dumps(details, ensure_ascii=False, default=str), database.utcnow(), claim_id),
+        )
+        db.commit()
     finally:
         db.close()
-
-    file_name_map = {d["file_id"]: d["filename"] for d in stored_docs}
-    enriched_fields: dict[str, Any] = {}
-    for k, v in (details.get("fields") or {}).items():
-        if not isinstance(v, dict):
-            continue
-        src = dict(v.get("source") or {}) if isinstance(v.get("source"), dict) else {}
-        if src.get("file_id") and src["file_id"] in file_name_map:
-            src["filename"] = file_name_map[src["file_id"]]
-        enriched_fields[k] = {"value": v.get("value"), "confidence": v.get("confidence"), "source": src}
-
-    context = {
-        "claim_id": claim_id,
-        "policy_number": row.get("policy_number"),
-        "policy": details.get("policy") or {"policy_number": row.get("policy_number")},
-        "decision": {
-            "decision": result.get("decision"),
-            "payable_amount": str(result["payable_amount"]) if result.get("payable_amount") is not None else None,
+    llm_result = handoff.get("llm_result") or {}
+    database.append_audit(
+        claim_id,
+        user["username"],
+        "claim_language_generated",
+        {
+            "status": llm_result.get("status"),
+            "error": llm_result.get("error"),
+            "model": llm_result.get("model"),
         },
-        "fields": enriched_fields,
-        "bill_lines": details.get("lines") or [],
-        "source_documents": stored_docs,
-        "flags": details.get("flags") or [],
-        "reason_codes": details.get("reason_codes") or [],
+    )
+    response = llm_result.get("response") if llm_result.get("status") == "ok" else None
+    return {
+        "claim_id": claim_id,
+        "status": llm_result.get("status"),
+        "error": llm_result.get("error"),
+        "model": llm_result.get("model"),
+        "response": response,
     }
-    agent = ClaimChatbotAgent()
-    reply = agent.answer(body.question, context)
-    return {"claim_id": claim_id, **reply}
 
 
 @app.post("/workbench/claims/{claim_id}/reevaluate")
@@ -964,10 +992,49 @@ def workbench_claim(
     narr = None
     if result and details:
         full_n = narrative.build_narrative(claim_id, row["policy_number"], result, details)
+        handoff = details.get("llm_handoff") or {}
+        handoff_result = handoff.get("llm_result") or {}
+        generated = (
+            handoff_result.get("response")
+            if handoff_result.get("status") == "ok"
+            else None
+        )
+        llm_generated = isinstance(generated, dict) and all(
+            isinstance(generated.get(key), str)
+            for key in (
+                "executive_summary_en",
+                "executive_summary_hi",
+                "notice_en",
+                "notice_hi",
+            )
+        )
+        if llm_generated and isinstance(generated, dict):
+            full_n["generation_source"] = "gpt-4.1-mini"
+            full_n["executive"]["paragraphs"] = [
+                generated["executive_summary_en"]
+            ]
+            full_n["notice"]["en"]["paragraphs"] = [
+                generated["notice_en"]
+            ]
+            full_n["notice"]["hi"]["paragraphs"] = [
+                generated["notice_hi"]
+            ]
         narr = {
+            "generation_source": full_n["generation_source"],
             "executive": full_n["executive"],
             "notice": full_n["notice"],
             "issues": full_n["issues"],
+            "summary_hi": (
+                generated["executive_summary_hi"]
+                if llm_generated and isinstance(generated, dict)
+                and isinstance(generated.get("executive_summary_hi"), str)
+                else None
+            ),
+            "clause_explanations": (
+                generated.get("clause_explanations", [])
+                if llm_generated and isinstance(generated, dict)
+                else []
+            ),
         }
     from copilot.agents import sources as agent_sources
     reason_labels = {
@@ -2278,16 +2345,17 @@ body {{
           </div>
           <div id="tab-summary">
             <div id="d-flag-banner" class="banner hidden" style="margin:0 0 .85rem"></div>
-            <strong style="font-size:.82rem">Deterministic Adjudication Breakdown <span class="muted">(INR Decimal)</span></strong>
+            <strong style="font-size:.82rem">Claim Calculation Summary</strong>
             <table class="adj-table">
               <thead><tr><th>Field</th><th>Extracted</th><th>Calculated</th><th>Final Audit</th></tr></thead>
               <tbody id="d-adj-body"></tbody>
             </table>
-            <strong style="font-size:.82rem">Evaluation Rationale</strong>
+            <strong style="font-size:.82rem">Evaluation Rationale (rule-based, not LLM-generated)</strong>
             <div class="notice-box" id="d-rationale-box" style="margin:.4rem 0 .95rem">—</div>
             <strong style="font-size:.82rem">Policy Citation <span class="muted">(Hybrid Retrieval)</span></strong>
             <div class="cite-box" id="d-cite-box">—</div>
             <strong style="font-size:.82rem">Bilingual Notice Preview</strong>
+            <div class="muted" style="font-size:.75rem;margin:.2rem 0">Rule-based template; this preview is not LLM-generated.</div>
             <div class="notice-toggle">
               <button type="button" class="tab-pill active" id="notice-btn-en">English</button>
               <button type="button" class="tab-pill" id="notice-btn-hi">हिंदी</button>
@@ -3081,12 +3149,16 @@ body {{
 </html>"""
 
 
+@app.get("/index.html", response_class=HTMLResponse, include_in_schema=False)
+def workbench_index() -> str:
+    return workbench_home()
+
+
 def _build_document_diagnostics(
     claim_id: str,
     files: list[dict[str, Any]],
     fields: dict[str, Any],
     lines: list[dict[str, Any]],
-    page_quality: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Build per-document extraction diagnostics and quality rationale for Claim Full-View."""
     diagnostics: list[dict[str, Any]] = []
@@ -3107,81 +3179,107 @@ def _build_document_diagnostics(
         name = str(f.get("filename") or stored.get("filename") or fid or "document")
         media = str(stored.get("media_type") or "")
         text = str(stored.get("text_content") or "")
-        char_count = len(text.strip())
         page_count = max(1, int(f.get("page_count") or stored.get("page_count") or 1))
         is_image = media.startswith("image/") or name.lower().endswith((".jpg", ".jpeg", ".png"))
-        chars_per_page = char_count / page_count
 
         from copilot.agents import sources as _ocr_src
         parsed_ocr_pages = _ocr_src.ocr_pages(text)
+        char_count = sum(len(page.text.strip()) for page in parsed_ocr_pages)
+        chars_per_page = char_count / page_count
+        stored_pages: list[dict[str, Any]] = []
+        if text.strip().startswith("{"):
+            try:
+                stored_data = json.loads(text)
+            except json.JSONDecodeError:
+                stored_data = {}
+            if isinstance(stored_data, dict) and isinstance(stored_data.get("pages"), list):
+                stored_pages = [
+                    page for page in stored_data["pages"] if isinstance(page, dict)
+                ]
+        methods = {
+            str(page.get("method") or "").casefold()
+            for page in stored_pages
+            if page.get("method")
+        }
         line_confs = [
             float(ln.confidence)
             for pg in parsed_ocr_pages
             for ln in pg.lines
             if ln.confidence is not None
         ]
-        real_mean_conf = (sum(line_confs) / len(line_confs)) if line_confs else None
-        has_local_ocr = bool(line_confs)
+        page_confidences: dict[int, float] = {}
+        for page_record in stored_pages:
+            page_number = int(page_record.get("page") or 1)
+            raw_confidence = page_record.get("confidence")
+            if isinstance(raw_confidence, (int, float)):
+                page_confidences[page_number] = float(raw_confidence)
+        for parsed_page in parsed_ocr_pages:
+            if parsed_page.page in page_confidences:
+                continue
+            confidence_values = [
+                float(line.confidence)
+                for line in parsed_page.lines
+                if line.confidence is not None
+            ]
+            if confidence_values:
+                page_confidences[parsed_page.page] = (
+                    sum(confidence_values) / len(confidence_values)
+                )
+        score = (
+            round(sum(page_confidences.values()) / len(page_confidences), 2)
+            if page_confidences
+            else None
+        )
 
-        if is_image:
-            doc_type = "Scanned Image"
-            extractor_used = "Local OCR (RapidOCR, offline)" if has_local_ocr else "gpt-4.1-mini-vision"
+        if any("embedded_text" in method or "pdfium-text" in method for method in methods):
+            extractor_used = "PDFium (embedded text)"
+            routing_reason = "Digital text extracted locally with PDFium; no confidence score is emitted for embedded text."
+        elif any("rapidocr" in method for method in methods) or line_confs:
+            extractor_used = "RapidOCR (local OCR)"
             routing_reason = (
-                f"Read locally on this server with RapidOCR ({len(line_confs)} line(s), mean confidence {real_mean_conf * 100:.1f}%)."
-                if has_local_ocr and real_mean_conf is not None
-                else "Image upload routed to Tier 2 (gpt-4.1-mini-vision) because no embedded PDF text layer exists."
+                f"Read locally with RapidOCR ({len(line_confs)} measured line confidence value(s))."
+                if line_confs
+                else "Read locally with RapidOCR; no confidence values were recorded."
             )
-            base_score = real_mean_conf if real_mean_conf is not None else (0.84 if char_count > 40 else 0.55)
-        elif has_local_ocr and real_mean_conf is not None:
-            doc_type = "Scanned PDF"
-            extractor_used = "Local OCR (RapidOCR, offline)"
-            routing_reason = f"Read locally on this server with RapidOCR ({len(line_confs)} line(s), mean confidence {real_mean_conf * 100:.1f}%)."
-            base_score = real_mean_conf
-        elif chars_per_page >= 80:
-            doc_type = "Digital PDF"
-            extractor_used = "PyMuPDF (embedded text)"
-            routing_reason = f"Clean embedded text layer read locally with PyMuPDF ({int(chars_per_page)} chars/page)."
-            base_score = 0.96
+        elif any("gpt-4.1-mini-vision" in method for method in methods):
+            extractor_used = "gpt-4.1-mini Vision"
+            routing_reason = "Flagged page(s) were extracted with gpt-4.1-mini Vision; the model did not return confidence scores."
+        elif any("tier2_unavailable" in method for method in methods):
+            extractor_used = "Tier 2 unavailable"
+            routing_reason = "The page required OCR or vision extraction, but no Tier 2 result was recorded."
+        elif not is_image and chars_per_page >= 80:
+            extractor_used = "Embedded PDF text (likely; legacy record)"
+            routing_reason = "This older record has no stored extractor metadata; text density suggests embedded PDF text."
         else:
-            doc_type = "Scanned PDF"
-            extractor_used = "Local OCR / Unscored"
-            routing_reason = f"Sparse or image-only PDF ({int(chars_per_page)} chars/page); run Re-evaluate to process with RapidOCR."
-            base_score = 0.78 if char_count > 20 else 0.45
+            extractor_used = "Extractor not recorded"
+            routing_reason = "This older record does not retain the extraction method; re-evaluate to record it."
+        doc_type = (
+            "Scanned Image" if is_image else
+            "Digital PDF" if "PDFium" in extractor_used or "Embedded PDF text" in extractor_used else
+            "Scanned PDF" if "rapidocr" in " ".join(methods) else
+            "Document"
+        )
 
-        breakdown: list[dict[str, str]] = [
-            {"factor": f"Base {extractor_used} extraction", "delta": f"+{base_score:.2f}"},
-        ]
-        score = base_score
-        if char_count == 0:
-            score = max(0.20, score - 0.35)
-            breakdown.append({"factor": "No readable text extracted", "delta": "-0.35"})
-        elif chars_per_page < 120 and not is_image:
-            score = max(0.25, score - 0.08)
-            breakdown.append({"factor": "Low text density / sparse layout", "delta": "-0.08"})
-        if any(l.get("evidence", {}).get("file_id") == fid for l in lines if isinstance(l, dict) and isinstance(l.get("evidence"), dict)):
-            score = max(0.25, score - 0.04)
-            breakdown.append({"factor": "Table column alignment ambiguity", "delta": "-0.04"})
-        score = round(max(0.0, min(0.99, score)), 2)
+        breakdown: list[dict[str, str]] = []
+        if score is not None:
+            breakdown.append({
+                "factor": "Measured extraction confidence",
+                "delta": f"{score:.2f}",
+            })
+        else:
+            breakdown.append({
+                "factor": "Confidence not emitted by the extraction method",
+                "delta": "Unscored",
+            })
 
-        # Page-level scores
-        pq_for_file = [p for p in page_quality if isinstance(p, dict) and p.get("file_id") == fid]
         page_scores: list[dict[str, Any]] = []
-        if pq_for_file:
-            for p in pq_for_file:
-                raw_s = p.get("score")
-                ps = round(float(raw_s) / 100.0, 2) if isinstance(raw_s, (int, float)) else score
-                page_scores.append({
-                    "page": p.get("page", 1),
-                    "score": ps,
-                    "note": str(p.get("band") or "evaluated").capitalize(),
-                })
-        else:
-            for pg in range(1, page_count + 1):
-                page_scores.append({
-                    "page": pg,
-                    "score": score,
-                    "note": "Clean text" if score >= 0.85 else "Review extracted layout" if score >= 0.65 else "Low readability",
-                })
+        for page_number in range(1, page_count + 1):
+            page_score = page_confidences.get(page_number)
+            page_scores.append({
+                "page": page_number,
+                "score": round(page_score, 2) if page_score is not None else None,
+                "note": "Measured confidence" if page_score is not None else "Not scored",
+            })
 
         impacted: list[dict[str, Any]] = []
         for fk, fv in fields.items():
@@ -3190,18 +3288,14 @@ def _build_document_diagnostics(
             src = fv.get("source") or {}
             if isinstance(src, dict) and src.get("file_id") == fid:
                 conf = fv.get("confidence")
-                conf_val = round(float(conf), 2) if isinstance(conf, (int, float)) else score
+                conf_val = round(float(conf), 2) if isinstance(conf, (int, float)) else None
                 impacted.append({
                     "field": fk.replace("_", " ").title(),
                     "confidence": conf_val,
-                    "status": "High" if conf_val >= 0.85 else "Review",
+                    "status": "Measured" if conf_val is not None else "Not scored",
                 })
 
-        recommendation = (
-            "Extraction quality is strong; spot-check key amounts against the source."
-            if score >= 0.85
-            else "Verify extracted line items and totals against the source document image."
-        )
+        recommendation = "Verify extracted values against the source document before adjudication."
         diagnostics.append({
             "file_id": fid,
             "doc_name": name,
@@ -3238,9 +3332,16 @@ def workbench_claim_page(
     files = details.get("files") or []
     flags = details.get("flags") or []
     steps = details.get("calculation_steps") or []
-    page_quality = details.get("page_quality") or []
     policy_info = details.get("policy") or {}
     reason_codes = details.get("reason_codes") or []
+    llm_handoff = details.get("llm_handoff") or {}
+    llm_result = llm_handoff.get("llm_result") or {}
+    llm_response = llm_result.get("response") if llm_result.get("status") == "ok" else None
+    llm_summary_ready = (
+        isinstance(llm_response, dict)
+        and isinstance(llm_response.get("executive_summary_en"), str)
+        and isinstance(llm_response.get("executive_summary_hi"), str)
+    )
     safe_id = html.escape(claim_id)
     decision_raw = str(result.get("decision") or "query").lower()
     decision_labels = {
@@ -3260,47 +3361,47 @@ def workbench_claim_page(
     last_eval = html.escape(str(row.get("updated_at") or row.get("created_at") or "—")[:16].replace("T", " "))
     error_code = row.get("error_code")
 
-    doc_diags = _build_document_diagnostics(claim_id, files, fields, lines, page_quality)
+    doc_diags = _build_document_diagnostics(claim_id, files, fields, lines)
     doc_score_by_id = {d["file_id"]: d["overall_score"] for d in doc_diags}
     doc_name_by_id = {d["file_id"]: d["doc_name"] for d in doc_diags}
-    tier1_docs = [d for d in doc_diags if "PyMuPDF" in d["extractor_used"]]
-    tier2_docs = [d for d in doc_diags if "PyMuPDF" not in d["extractor_used"]]
-    t1_avg = round(sum(d["overall_score"] for d in tier1_docs) / len(tier1_docs), 2) if tier1_docs else None
-    t2_avg = round(sum(d["overall_score"] for d in tier2_docs) / len(tier2_docs), 2) if tier2_docs else None
+    pdfium_text_docs = [d for d in doc_diags if d["extractor_used"] == "PDFium (embedded text)"]
+    rapidocr_docs = [d for d in doc_diags if d["extractor_used"] == "RapidOCR (local OCR)"]
+    vision_docs = [d for d in doc_diags if d["extractor_used"] == "gpt-4.1-mini Vision"]
+    unavailable_docs = [d for d in doc_diags if d["extractor_used"] == "Tier 2 unavailable"]
 
-    # Compute numeric avg confidence (never bare "unscored" when documents exist)
     conf_values = [
         float(v["confidence"])
         for v in fields.values()
         if isinstance(v, dict) and isinstance(v.get("confidence"), (int, float))
     ]
-    if not conf_values and doc_diags:
-        conf_values = [d["overall_score"] for d in doc_diags]
     if conf_values:
-        avg_conf_num = round(sum(conf_values) / len(conf_values), 2)
-        avg_conf_band = "High" if avg_conf_num >= 0.85 else "Medium-High" if avg_conf_num >= 0.75 else "Review" if avg_conf_num >= 0.55 else "Low"
-        avg_conf_display = f"{avg_conf_num:.2f} ({avg_conf_band})"
-        avg_conf_pct = int(round(avg_conf_num * 100))
-        avg_conf_color = "good" if avg_conf_num >= 0.75 else "review" if avg_conf_num >= 0.55 else "low"
+        avg_conf_value = round(sum(conf_values) / len(conf_values), 2)
+        avg_conf_display = f"{avg_conf_value:.2f}"
+        avg_conf_pct = int(round(avg_conf_value * 100))
+        avg_conf_color = "good" if avg_conf_value >= 0.85 else "review" if avg_conf_value >= 0.55 else "low"
     else:
-        avg_conf_num = 0.0
-        avg_conf_display = "0.00 (No docs)"
+        avg_conf_value = None
+        avg_conf_display = "Not scored"
         avg_conf_pct = 0
         avg_conf_color = "low"
 
-    tier_breakdown_parts = []
-    if t1_avg is not None:
-        tier_breakdown_parts.append(f"Tier 1: {t1_avg:.2f} (PyMuPDF)")
-    if t2_avg is not None:
-        tier_breakdown_parts.append(f"Tier 2: {t2_avg:.2f} (gpt-4.1-mini Vision)")
-    tier_breakdown = " · ".join(tier_breakdown_parts) if tier_breakdown_parts else "No documents processed yet"
+    unrecorded_docs = (
+        len(doc_diags) - len(pdfium_text_docs) - len(rapidocr_docs)
+        - len(vision_docs) - len(unavailable_docs)
+    )
+    tier_breakdown = (
+        f"PDFium text: {len(pdfium_text_docs)} · RapidOCR: {len(rapidocr_docs)} · "
+        f"gpt-4.1-mini Vision: {len(vision_docs)} · Tier 2 unavailable: {len(unavailable_docs)} · "
+        f"Method not recorded: {unrecorded_docs}"
+        if doc_diags else "No documents processed yet"
+    )
 
     total_claimed_val = (fields.get("total_billed") or {}).get("value") or (result.get("fields") or {}).get("total_billed")
     total_claimed_display = _format_money(total_claimed_val) if total_claimed_val is not None else "Not extracted"
     primary_hold = reason_codes[0] if reason_codes else ("TOTAL_MISMATCH" if any(f.get("check_id") == "total_mismatch" for f in flags) else "OFFICER_REVIEW")
     if payable_raw is not None:
         payable_main = _format_money(payable_raw)
-        payable_sub = "Deterministic calculation (Python Decimal)"
+        payable_sub = "Calculated from extracted charges and applicable policy rules"
     else:
         payable_main = "₹ -- (Held)"
         payable_sub = f"Pending: {html.escape(str(primary_hold))}"
@@ -3363,32 +3464,49 @@ def workbench_claim_page(
 
     exec_summary = (
         f"Inpatient claim ({total_claimed_display} claimed) across {len(doc_diags)} document(s) "
-        f"({len(tier1_docs)} Tier 1 digital, {len(tier2_docs)} Tier 2 vision/scan). "
+        f"({len(pdfium_text_docs)} PDFium text, {len(rapidocr_docs)} RapidOCR, "
+        f"{len(vision_docs)} gpt-4.1-mini Vision, {len(unavailable_docs)} Tier 2 unavailable, "
+        f"{unrecorded_docs} method not recorded). "
         f"Adjudication status is <strong>{html.escape(decision_display)}</strong>"
         + (exec_hold_detail if payable_raw is None else f" with provisional payable {payable_main}.")
     )
+    exec_summary_heading = "EXECUTIVE SUMMARY (template-generated):"
+    if llm_summary_ready and isinstance(llm_response, dict):
+        exec_summary = html.escape(str(llm_response["executive_summary_en"]))
+        exec_summary_heading = "EXECUTIVE SUMMARY (gpt-4.1-mini):"
 
-    # Document Extraction & Quality Scores HTML with hover rationale popover
+    # Show measured confidence only; extraction methods without a score remain unscored.
     doc_cards_html_parts: list[str] = []
     for d in doc_diags:
-        pct = int(round(d["overall_score"] * 100))
-        bar_cls = "good" if d["overall_score"] >= 0.85 else "review" if d["overall_score"] >= 0.65 else "low"
+        measured_score = d["overall_score"]
+        pct = int(round(measured_score * 100)) if measured_score is not None else 0
+        score_display = f"{measured_score:.2f}" if measured_score is not None else "Not scored"
+        bar_cls = (
+            "good" if measured_score >= 0.85 else "review" if measured_score >= 0.55 else "low"
+        ) if measured_score is not None else "review"
         qr = d["quality_rationale"]
         bd_li = "".join(
             f'<li>{html.escape(b["factor"])}: <strong>{html.escape(b["delta"])}</strong></li>'
             for b in qr["score_breakdown"]
         )
-        pg_li = "".join(
-            f'<li>Page {ps["page"]}: <strong>{ps["score"]:.2f}</strong> ({html.escape(ps["note"])})</li>'
-            for ps in qr["page_scores"]
-        )
-        imp_li = (
-            "".join(
-                f'<li>{html.escape(i["field"])} ({i["confidence"]:.2f} {html.escape(i["status"])})</li>'
-                for i in qr["impacted_fields"]
+        page_items = []
+        for ps in qr["page_scores"]:
+            page_score_display = format(ps["score"], ".2f") if ps["score"] is not None else "Not scored"
+            page_items.append(
+                f'<li>Page {ps["page"]}: <strong>{page_score_display}</strong> ({html.escape(ps["note"])})</li>'
             )
-            or "<li>No primary fields anchored to this document.</li>"
-        )
+        pg_li = "".join(page_items)
+        impacted_items = []
+        for item in qr["impacted_fields"]:
+            field_confidence = (
+                format(item["confidence"], ".2f")
+                if item["confidence"] is not None else "Not scored"
+            )
+            impacted_items.append(
+                f'<li>{html.escape(item["field"])} ({field_confidence} {html.escape(item["status"])})</li>'
+            )
+        imp_li = "".join(impacted_items) or "<li>No primary fields anchored to this document.</li>"
+        pct_label = f"{pct}%" if measured_score is not None else "—"
         doc_cards_html_parts.append(
             f"""<div class="fv-doc-row">
               <div class="fv-doc-meta">
@@ -3397,17 +3515,17 @@ def workbench_claim_page(
               </div>
               <div class="fv-doc-bar">
                 <div class="conf-bar"><span class="conf-fill {bar_cls}" style="width:{pct}%"></span></div>
-                <span class="conf-num">{pct}%</span>
+                <span class="conf-num">{pct_label}</span>
               </div>
               <div class="fv-score-wrap" tabindex="0">
-                <span class="fv-score-pill {bar_cls}">{d['overall_score']:.2f}</span>
+                <span class="fv-score-pill {bar_cls}">{score_display}</span>
                 <div class="fv-popover" role="tooltip">
-                  <div class="fv-pop-title">Quality Rationale: {html.escape(d['doc_name'])} ({d['overall_score']:.2f})</div>
-                  <div class="fv-pop-sec"><strong>Score Breakdown</strong><ul>{bd_li}</ul></div>
+                  <div class="fv-pop-title">Extraction Details: {html.escape(d['doc_name'])} ({score_display})</div>
+                  <div class="fv-pop-sec"><strong>Measured Confidence</strong><ul>{bd_li}</ul></div>
                   <div class="fv-pop-sec"><strong>Routing Reason</strong><div>{html.escape(qr['routing_reason'])}</div></div>
                   <div class="fv-pop-sec"><strong>Page Breakdown</strong><ul>{pg_li}</ul></div>
-                  <div class="fv-pop-sec"><strong>Impacted Fields</strong><ul>{imp_li}</ul></div>
-                  <div class="fv-pop-sec"><strong>Agent Note</strong><div>{html.escape(qr['agent_recommendation'])}</div></div>
+                  <div class="fv-pop-sec"><strong>Fields from this document</strong><ul>{imp_li}</ul></div>
+                  <div class="fv-pop-sec"><strong>Review note</strong><div>{html.escape(qr['agent_recommendation'])}</div></div>
                 </div>
               </div>
             </div>"""
@@ -3427,14 +3545,17 @@ def workbench_claim_page(
         raw_conf = record.get("confidence")
         if isinstance(raw_conf, (int, float)):
             c_val = round(float(raw_conf), 2)
-        elif fid and fid in doc_score_by_id:
+        elif fid and fid in doc_score_by_id and doc_score_by_id[fid] is not None:
             c_val = doc_score_by_id[fid]
-        elif val not in (None, ""):
-            c_val = avg_conf_num
         else:
-            c_val = 0.0
-        c_lbl = "High" if c_val >= 0.85 else "Review" if c_val >= 0.55 else "Missing"
-        c_cls = "good" if c_val >= 0.85 else "review" if c_val >= 0.55 else "low"
+            c_val = None
+        c_lbl = (
+            "High" if c_val >= 0.85 else "Review" if c_val >= 0.55 else "Low"
+        ) if c_val is not None else "Not scored"
+        c_cls = (
+            "good" if c_val >= 0.85 else "review" if c_val >= 0.55 else "low"
+        ) if c_val is not None else "review"
+        c_val_display = format(c_val, ".2f") if c_val is not None else "—"
         if fid:
             src_name = html.escape(doc_name_by_id.get(fid, fid[:8]))
             loc = f"p.{pg}" if pg else ""
@@ -3448,7 +3569,7 @@ def workbench_claim_page(
         field_rows_html.append(
             f"<tr><td><strong>{html.escape(key.replace('_', ' ').title())}</strong></td>"
             f"<td>{display}</td>"
-            f"<td><span class='fv-score-pill {c_cls}'>{c_val:.2f} {c_lbl}</span></td>"
+            f"<td><span class='fv-score-pill {c_cls}'>{c_val_display} {c_lbl}</span></td>"
             f"<td class='muted'>{src_label}</td>"
             f"<td>{action_link}</td></tr>"
         )
@@ -3508,7 +3629,7 @@ def workbench_claim_page(
             f"<tr><td><strong>Claimed Gross Amount</strong></td><td style='text-align:right;font-weight:650'>{total_claimed_display}</td><td style='text-align:right'><span class='code-pill'>extracted</span></td></tr>"
         )
     calc_rows_html.append(
-        f"<tr style='background:#f4f9f8'><td><strong>Provisional Payable Amount</strong><div class='muted' style='font-size:.76rem'>{payable_sub}</div></td><td style='text-align:right;font-weight:750'>{payable_main}</td><td style='text-align:right'><span class='code-pill'>Decimal</span></td></tr>"
+        f"<tr style='background:#f4f9f8'><td><strong>Provisional Payable Amount</strong><div class='muted' style='font-size:.76rem'>{payable_sub}</div></td><td style='text-align:right;font-weight:750'>{payable_main}</td><td style='text-align:right'><span class='code-pill'>calculated</span></td></tr>"
     )
     calc_table_html = "".join(calc_rows_html)
 
@@ -3543,7 +3664,7 @@ def workbench_claim_page(
             '<div><strong>Why Payable is Held:</strong></div>'
             + "".join(f"<div style='margin-top:.2rem'>{line}</div>" for line in rationale_lines)
             + f'<div style="margin-top:.35rem"><strong>Proposed Next Step:</strong> {next_step}</div>'
-            + '<div class="muted" style="margin-top:.3rem;font-size:.76rem"><em>About Decimal:</em> Python <code>Decimal</code> performs exact base-10 arithmetic (rounded to ₹0.01 with <code>ROUND_HALF_UP</code>) so rupee/paisa calculations never suffer from binary floating-point rounding errors.</div>'
+
             '</div>'
         )
 
@@ -3572,6 +3693,32 @@ def workbench_claim_page(
         )
 
     unresolved_rules = policy_info.get("unresolved_rules") or []
+    policy_rows = narrative_view(
+        claim_id,
+        str(row.get("policy_number") or ""),
+        result,
+        details,
+    ).policy_rows
+    policy_rows_html = ""
+    if policy_rows:
+        policy_rows_html = (
+            "<div class='table-wrap'><table><thead><tr><th>Rule</th>"
+            "<th>Application</th><th>Policy citation</th></tr></thead><tbody>"
+            + "".join(
+                "<tr>"
+                f"<td>{html.escape(str(rule.get('label') or rule.get('kind') or 'Rule'))}</td>"
+                f"<td>{html.escape(str(rule.get('detail') or ''))}</td>"
+                f"<td>{html.escape(str(rule.get('ref') or rule.get('section') or '—'))}"
+                + (
+                    f"<br><span class='muted'>{html.escape(str(rule.get('quote') or ''))}</span>"
+                    if rule.get("quote")
+                    else ""
+                )
+                + "</td></tr>"
+                for rule in policy_rows
+            )
+            + "</tbody></table></div>"
+        )
     policy_backing_html = (
         f"<p><strong>Policy:</strong> {policy} &nbsp;·&nbsp; <strong>Version:</strong> {html.escape(str(policy_info.get('version') or 'unmapped'))}</p>"
         + (
@@ -3581,6 +3728,7 @@ def workbench_claim_page(
             if unresolved_rules
             else "<p class='muted'>All policy rules resolved and verified.</p>"
         )
+        + policy_rows_html
     )
 
     notice_en = [
@@ -3595,6 +3743,24 @@ def workbench_claim_page(
         f"देय राशि: {payable_main}",
         f"सक्रिय फ़्लैग: {', '.join(active_codes_list) if active_codes_list else 'कोई नहीं'}",
     ]
+    notice_heading = "Template Notice (EN / HI)"
+    notice_disclaimer = (
+        "<strong>Template-generated, not LLM-generated:</strong> This bilingual (English &amp; Hindi) preview is assembled from the stored claim result and flags. It is not generated by an LLM; verify its values against the adjudication record before use."
+    )
+    if llm_summary_ready and isinstance(llm_response, dict):
+        notice_heading = "LLM Draft Notice (EN / HI)"
+        notice_disclaimer = (
+            "<strong>gpt-4.1-mini draft:</strong> Language-only output validated against the immutable deterministic adjudication payload. Decisions and amounts remain unchanged."
+        )
+        notice_en = [
+            str(llm_response["executive_summary_en"]),
+            str(llm_response["notice_en"]),
+            *[str(item) for item in llm_response.get("clause_explanations") or []],
+        ]
+        notice_hi = [
+            str(llm_response["executive_summary_hi"]),
+            str(llm_response["notice_hi"]),
+        ]
     notice_en_html = "".join(f"<li>{html.escape(x)}</li>" for x in notice_en)
     notice_hi_html = "".join(f"<li>{html.escape(x)}</li>" for x in notice_hi)
 
@@ -3638,11 +3804,16 @@ def workbench_claim_page(
     .fv-chat-fab{position:fixed;right:1.25rem;bottom:1.25rem;z-index:300;border:0;border-radius:999px;padding:.7rem 1.1rem;background:var(--teal);color:#fff;font:inherit;font-size:.86rem;font-weight:700;cursor:pointer;box-shadow:0 12px 28px rgba(8,127,120,.32)}
     .fv-chat-fab:hover{background:var(--teal-deep)}
     .fv-chat-drawer{position:fixed;right:1.25rem;bottom:4.6rem;z-index:310;width:min(380px,calc(100vw - 2rem));height:460px;display:flex;flex-direction:column;background:#fff;border:1px solid var(--line);border-radius:16px;box-shadow:0 20px 50px rgba(21,32,43,.22);overflow:hidden}
-    .fv-chat-head{display:flex;justify-content:space-between;align-items:center;padding:.75rem 1rem;background:var(--teal-deep);color:#fff;font-size:.86rem;font-weight:700}
+    .fv-chat-head{display:flex;justify-content:space-between;align-items:center;gap:.6rem;padding:.75rem 1rem;background:var(--teal-deep);color:#fff;font-size:.86rem;font-weight:700}
+    .fv-chat-language{display:flex;align-items:center;gap:.3rem;font-size:.72rem;font-weight:500}
+    .fv-chat-language select{max-width:5.2rem;padding:.2rem;border-radius:6px}
     .fv-chat-msgs{flex:1;overflow-y:auto;padding:.8rem;display:flex;flex-direction:column;gap:.55rem;background:#f8fbfb;font-size:.82rem}
     .fv-msg{padding:.55rem .75rem;border-radius:10px;white-space:pre-wrap;line-height:1.45;max-width:92%}
     .fv-msg.user{align-self:flex-end;background:var(--teal);color:#fff}
     .fv-msg.bot{align-self:flex-start;background:#fff;border:1px solid var(--line);color:var(--ink)}
+    .fv-msg-mode{display:inline-block;margin-top:.4rem;color:var(--muted);font-size:.69rem}
+    .fv-chat-ref{display:inline-block;margin:.15rem .25rem .15rem 0;color:var(--teal-deep);font-size:.72rem}
+    .fv-chat-followups{display:flex;flex-wrap:wrap;gap:.3rem;margin-top:.5rem}
     .fv-chat-chips{display:flex;flex-wrap:wrap;gap:.3rem;padding:.4rem .75rem;border-top:1px solid var(--line);background:#fff}
     .fv-chip-btn{border:1px solid var(--line);background:#f4f9f8;color:var(--teal-deep);border-radius:999px;padding:.2rem .55rem;font-size:.72rem;font-weight:650;cursor:pointer}
     .fv-chat-form{display:flex;gap:.45rem;padding:.6rem .75rem;border-top:1px solid var(--line);background:#fff}
@@ -3677,7 +3848,11 @@ def workbench_claim_page(
     </header>
 
     <section class="fv-exec" role="note">
-      <div><strong>✦ EXECUTIVE SUMMARY:</strong> {exec_summary}</div>
+      <div><strong>✦ {exec_summary_heading}</strong> {exec_summary}</div>
+      <div>
+        <button type="button" class="btn" id="fv-generate-summary">{'Regenerate' if llm_summary_ready else 'Generate'} LLM summary</button>
+        <div class="muted" id="fv-summary-status" role="status" style="font-size:.72rem;margin-top:.25rem"></div>
+      </div>
       <span class="status {'ready' if payable_raw is not None else 'needs_review'}">{'Ready' if payable_raw is not None else 'Review required'}</span>
     </section>
     {error_banner}
@@ -3689,12 +3864,12 @@ def workbench_claim_page(
         <div class="fv-kpi-sub">Action required before final payout</div>
       </article>
       <article class="fv-kpi">
-        <div class="fv-kpi-head"><span>Payable</span><span class="fv-info" tabindex="0">i<span class="fv-tip">Calculated using Python <strong>Decimal</strong> rules. Held whenever required evidence or policy mapping is unresolved.</span></span></div>
+        <div class="fv-kpi-head"><span>Payable</span><span class="fv-info" tabindex="0">i<span class="fv-tip">Based on extracted bill evidence and mapped policy rules. Held whenever required evidence or policy mapping is unresolved.</span></span></div>
         <div class="fv-kpi-val">{payable_main}</div>
         <div class="fv-kpi-sub">{payable_sub}</div>
       </article>
       <article class="fv-kpi">
-        <div class="fv-kpi-head"><span>Avg Confidence</span><span class="fv-info" tabindex="0">i<span class="fv-tip">Produced by <strong>ClaimAssessorAgent</strong>. Rolls up Tier 1 (PyMuPDF) and Tier 2 (gpt-4.1-mini Vision) extraction quality.</span></span></div>
+        <div class="fv-kpi-head"><span>Measured Confidence</span><span class="fv-info" tabindex="0">i<span class="fv-tip">Average of confidence values provided by extractors for sourced fields. Values are not inferred when an extractor provides none.</span></span></div>
         <div class="fv-kpi-val" style="display:flex;align-items:center;gap:.5rem">{html.escape(avg_conf_display)}</div>
         <div class="conf-bar" style="margin:.25rem 0 .35rem"><span class="conf-fill {avg_conf_color}" style="width:{avg_conf_pct}%"></span></div>
         <div class="fv-kpi-sub">{html.escape(tier_breakdown)}</div>
@@ -3711,15 +3886,15 @@ def workbench_claim_page(
       <button type="button" class="fv-tab" data-fv-tab="sources">Source Docs &amp; OCR ({len(doc_diags)})</button>
       <button type="button" class="fv-tab" data-fv-tab="lines">Bill Lines ({len(lines)} items)</button>
       <button type="button" class="fv-tab" data-fv-tab="policy">Policy Backing</button>
-      <button type="button" class="fv-tab" data-fv-tab="notice">Notice Draft (EN/HI)</button>
+      <button type="button" class="fv-tab" data-fv-tab="notice">{'LLM' if llm_summary_ready else 'Template'} Notice (EN/HI)</button>
     </div>
 
     <div id="fv-panel-overview">
-      <div class="fv-tab-summary"><strong>Overview &amp; Audit Summary:</strong> Consolidates Tier 1/Tier 2 document extraction ({len(doc_diags)} doc(s), avg confidence <strong>{avg_conf_num:.2f}</strong>), deterministic <code>Decimal</code> adjudication ({html.escape(decision_display)}), and {active_flag_count} active / {passed_count} passed integrity checks. Confidence scores reflect extraction engine reliability minus penalties for sparse text or table ambiguity.</div>
+      <div class="fv-tab-summary"><strong>Overview &amp; Audit Summary:</strong> Lists the extraction method for {len(doc_diags)} document(s); measured field confidence is <strong>{html.escape(avg_conf_display)}</strong>. Recommendation: {html.escape(decision_display)}. Integrity checks: {active_flag_count} active / {passed_count} passed.</div>
       <div class="fv-grid">
       <div style="display:grid;gap:1rem">
         <section class="panel fv-quality-panel">
-          <h2 style="margin-bottom:.75rem">Document Extraction &amp; Quality Scores <span class="muted" style="font-size:.82rem;font-weight:500">(ClaimAssessorAgent)</span></h2>
+          <h2 style="margin-bottom:.75rem">Document Extraction &amp; Measured Confidence <span class="muted" style="font-size:.82rem;font-weight:500">(ClaimAssessorAgent)</span></h2>
           {docs_quality_html}
         </section>
         <section class="panel">
@@ -3734,7 +3909,7 @@ def workbench_claim_page(
       </div>
       <div style="display:grid;gap:1rem">
         <section class="panel">
-          <h2 style="margin-bottom:.75rem">Deterministic Calculation Trail <span class="muted" style="font-size:.82rem;font-weight:500">(PolicyCheckerAgent — Python Decimal)</span></h2>
+          <h2 style="margin-bottom:.75rem">Calculation Trail <span class="muted" style="font-size:.82rem;font-weight:500">(PolicyCheckerAgent)</span></h2>
           <div class="table-wrap">
             <table>
               <thead><tr><th>Line Item / Rule</th><th style="text-align:right">Line Payable</th><th style="text-align:right">Source / Clause</th></tr></thead>
@@ -3753,13 +3928,13 @@ def workbench_claim_page(
 
     <section id="fv-panel-sources" class="panel fv-quality-panel hidden">
       <h2>Source Docs &amp; OCR Diagnostics</h2>
-      <div class="fv-tab-summary"><strong>What was done &amp; Scoring Rationale:</strong> Processed {len(tier1_docs)} digital PDF(s) via Tier 1 (PyMuPDF) and escalated {len(tier2_docs)} scanned PDF/image(s) to Tier 2 (<code>gpt-4.1-mini-vision</code>). Each score starts from a base extraction reliability and applies deductions for empty/sparse text or ambiguous table columns. Hover any score pill for the full page-level breakdown.</div>
+      <div class="fv-tab-summary"><strong>Extraction methods:</strong> {len(pdfium_text_docs)} document(s) used PDFium embedded-text extraction, {len(rapidocr_docs)} used local RapidOCR, and {len(vision_docs)} used gpt-4.1-mini Vision. {len(unavailable_docs)} required Tier 2 but did not have a result; {unrecorded_docs} older record(s) do not retain method metadata. Confidence is shown only when provided by an extractor.</div>
       {docs_quality_html}
     </section>
 
     <section id="fv-panel-lines" class="panel hidden">
       <h2>Bill Lines ({len(lines)})</h2>
-      <div class="fv-tab-summary"><strong>What was done &amp; Scoring Rationale:</strong> Parsed {len(lines)} itemized charge line(s) from bill documents and categorized each (room, nursing, doctor visit, medicine, or unclassified). Totals are verified against the stated grand total ({total_claimed_display}) within ₹1.00 tolerance using Python <code>Decimal</code> to avoid floating-point drift.</div>
+      <div class="fv-tab-summary"><strong>What was done:</strong> Parsed {len(lines)} itemized charge line(s) from bill documents and categorized each (room, nursing, doctor visit, medicine, or unclassified). Totals are checked against the stated grand total ({total_claimed_display}) within ₹1.00 tolerance.</div>
       <div class="table-wrap">{lines_html}</div>
     </section>
 
@@ -3770,8 +3945,8 @@ def workbench_claim_page(
     </section>
 
     <section id="fv-panel-notice" class="panel hidden">
-      <h2>Notice Draft (EN / HI)</h2>
-      <div class="fv-tab-summary"><strong>What was done &amp; Scoring Rationale:</strong> Generated bilingual (English &amp; Hindi) preliminary notice drafts strictly from the deterministic adjudication payload. Guardrails ensure the decision, payable status, and reason codes echo the Python rule engine exactly without inventing new numbers.</div>
+      <h2>{notice_heading}</h2>
+      <div class="fv-tab-summary">{notice_disclaimer}</div>
       <div class="two-col">
         <div><strong>English</strong><ul style="padding-left:1.25rem;font-size:.88rem">{notice_en_html}</ul></div>
         <div><strong>हिंदी</strong><ul style="padding-left:1.25rem;font-size:.88rem">{notice_hi_html}</ul></div>
@@ -3818,6 +3993,11 @@ def workbench_claim_page(
   <aside class="fv-chat-drawer hidden" id="fv-chat-drawer" aria-label="Claim Copilot Chat">
     <div class="fv-chat-head">
       <span>✦ Claim &amp; Policy Copilot</span>
+      <label class="fv-chat-language">Language
+        <select id="fv-chat-language" aria-label="Response language">
+          <option value="auto">Auto</option><option value="en">English</option><option value="hi">हिंदी</option>
+        </select>
+      </label>
       <button type="button" id="fv-chat-close" style="background:transparent;border:0;color:#fff;font-size:1rem;cursor:pointer">✕</button>
     </div>
     <div class="fv-chat-msgs" id="fv-chat-msgs">
@@ -3841,6 +4021,31 @@ def workbench_claim_page(
   const actionSelect = document.getElementById('action-select');
   const actionError = document.getElementById('action-error');
   const actionOk = document.getElementById('action-ok');
+  const summaryButton = document.getElementById('fv-generate-summary');
+  const summaryStatus = document.getElementById('fv-summary-status');
+
+  summaryButton.addEventListener('click', async () => {{
+    summaryButton.disabled = true;
+    summaryStatus.textContent = 'Generating and validating language-only draft…';
+    try {{
+      const response = await fetch('/workbench/claims/' + encodeURIComponent(claimId) + '/generate-summary', {{
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {{ 'X-CSRF-Token': sessionStorage.getItem(csrfKey) || '' }},
+      }});
+      const data = await response.json().catch(() => ({{}}));
+      if (!response.ok || data.status !== 'ok') {{
+        summaryStatus.textContent = 'LLM draft unavailable: ' + (data.error || data.status || response.status);
+        return;
+      }}
+      summaryStatus.textContent = 'Validated. Reloading…';
+      window.location.reload();
+    }} catch (_error) {{
+      summaryStatus.textContent = 'LLM draft request failed. The deterministic decision is unchanged.';
+    }} finally {{
+      summaryButton.disabled = false;
+    }}
+  }});
 
   document.querySelectorAll('.fv-tab').forEach((btn) => {{
     btn.addEventListener('click', () => {{
@@ -3902,6 +4107,21 @@ def workbench_claim_page(
   const chatMsgs = document.getElementById('fv-chat-msgs');
   const chatInput = document.getElementById('fv-chat-input');
   const chatSend = document.getElementById('fv-chat-send');
+  const chatLanguage = document.getElementById('fv-chat-language');
+  const chatHistoryKey = 'starr_chat_' + claimId;
+  let chatHistory = [];
+
+  try {{
+    const savedHistory = JSON.parse(sessionStorage.getItem(chatHistoryKey) || '[]');
+    if (Array.isArray(savedHistory)) {{
+      chatHistory = savedHistory.filter((turn) =>
+        turn && (turn.role === 'user' || turn.role === 'assistant')
+        && typeof turn.text === 'string' && turn.text.length <= 2000
+      ).slice(-6);
+    }}
+  }} catch (_error) {{
+    chatHistory = [];
+  }}
 
   function appendChat(role, text) {{
     const div = document.createElement('div');
@@ -3909,11 +4129,96 @@ def workbench_claim_page(
     div.textContent = text;
     chatMsgs.appendChild(div);
     chatMsgs.scrollTop = chatMsgs.scrollHeight;
+    return div;
+  }}
+
+  function saveChatHistory() {{
+    chatHistory = chatHistory.slice(-6).map((turn) => ({{ role: turn.role, text: turn.text.slice(0, 2000) }}));
+    sessionStorage.setItem(chatHistoryKey, JSON.stringify(chatHistory));
+  }}
+
+  function appendReference(parent, citation) {{
+    const label = citation.ref || citation.section || 'Source';
+    if (citation.file_id) {{
+      const link = document.createElement('a');
+      link.className = 'fv-chat-ref';
+      link.textContent = label;
+      link.href = '/workbench/claims/' + encodeURIComponent(claimId) + '/files/'
+        + encodeURIComponent(citation.file_id)
+        + (citation.page ? '#page=' + encodeURIComponent(String(citation.page)) : '');
+      link.target = '_blank';
+      link.rel = 'noopener';
+      parent.appendChild(link);
+    }} else {{
+      const reference = document.createElement('span');
+      reference.className = 'fv-chat-ref';
+      reference.textContent = label;
+      parent.appendChild(reference);
+    }}
+  }}
+
+  function appendChatResponse(data) {{
+    const div = appendChat('bot', '');
+    const answer = document.createElement('div');
+    answer.textContent = data.sections && data.sections.answer ? data.sections.answer : data.answer;
+    div.appendChild(answer);
+
+    const sections = data.sections || {{}};
+    if (Array.isArray(sections.breakdown) && sections.breakdown.length) {{
+      const list = document.createElement('ul');
+      sections.breakdown.forEach((item) => {{
+        const li = document.createElement('li');
+        li.textContent = item;
+        list.appendChild(li);
+      }});
+      div.appendChild(list);
+    }}
+    ['policy', 'evidence'].forEach((name) => {{
+      (Array.isArray(sections[name]) ? sections[name] : []).forEach((item) => {{
+        const line = document.createElement('div');
+        line.textContent = [item.label, item.detail, item.text].filter(Boolean).join(': ');
+        if (item.ref || item.file_id) appendReference(line, item);
+        div.appendChild(line);
+      }});
+    }});
+    (Array.isArray(data.citations) ? data.citations : []).forEach((citation) => {{
+      const refs = document.createElement('div');
+      appendReference(refs, citation);
+      div.appendChild(refs);
+    }});
+
+    const mode = document.createElement('span');
+    mode.className = 'fv-msg-mode';
+    if (data.mode === 'llm') {{
+      mode.textContent = (data.provider || 'Microsoft Foundry') + ' · ' + (data.model || 'gpt-4.1-mini');
+    }} else {{
+      mode.textContent = 'Offline grounded';
+      mode.title = 'Fallback: ' + (data.fallback_reason || 'llm_unavailable');
+    }}
+    div.appendChild(mode);
+
+    if (Array.isArray(data.follow_ups) && data.follow_ups.length) {{
+      const followups = document.createElement('div');
+      followups.className = 'fv-chat-followups';
+      data.follow_ups.forEach((question) => {{
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'fv-chip-btn';
+        button.textContent = question;
+        button.addEventListener('click', () => askCopilot(question));
+        followups.appendChild(button);
+      }});
+      div.appendChild(followups);
+    }}
+    chatMsgs.scrollTop = chatMsgs.scrollHeight;
   }}
 
   async function askCopilot(question) {{
     if (!question.trim()) return;
+    const priorHistory = chatHistory.slice(-6);
     appendChat('user', question);
+    chatHistory.push({{ role: 'user', text: question.slice(0, 2000) }});
+    saveChatHistory();
     chatInput.value = '';
     chatSend.disabled = true;
     try {{
@@ -3924,7 +4229,11 @@ def workbench_claim_page(
           'Content-Type': 'application/json',
           'X-CSRF-Token': sessionStorage.getItem(csrfKey) || '',
         }},
-        body: JSON.stringify({{ question }}),
+        body: JSON.stringify({{
+          question,
+          history: priorHistory,
+          language: chatLanguage.value,
+        }}),
       }});
       if (!res.ok) {{
         const detail = await res.json().catch(() => ({{}}));
@@ -3932,8 +4241,9 @@ def workbench_claim_page(
         return;
       }}
       const data = await res.json();
-      const modeTag = data.mode === 'foundry' ? ' [gpt-4.1-mini]' : ' [local grounded]';
-      appendChat('bot', data.answer + modeTag);
+      appendChatResponse(data);
+      chatHistory.push({{ role: 'assistant', text: String(data.answer || '').slice(0, 2000) }});
+      saveChatHistory();
     }} finally {{
       chatSend.disabled = false;
       chatInput.focus();
@@ -3949,6 +4259,7 @@ def workbench_claim_page(
     e.preventDefault();
     askCopilot(chatInput.value);
   }});
+  chatHistory.forEach((turn) => appendChat(turn.role === 'assistant' ? 'bot' : 'user', turn.text));
   </script>
 </body>
 </html>"""

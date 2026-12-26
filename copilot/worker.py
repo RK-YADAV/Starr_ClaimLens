@@ -6,19 +6,15 @@ import json
 import os
 import re
 import threading
-import time
 import uuid
 from datetime import date
-from decimal import Decimal
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from copilot import database
+from copilot.evaluate import evaluate_claim
 from copilot.ingestion import IntakeError, pinned_destination
-from copilot.models import AdjudicationPayload, EVAL_FLAGS
-from copilot.pipeline import extract_document_with_ocr, extract_facts
-from copilot.policy import policy_for_number
-from copilot.rules import adjudicate
+from copilot.pipeline import extract_document_with_ocr
 
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", "25000000"))
 DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT_SECONDS", "10"))
@@ -28,7 +24,6 @@ _worker_thread: threading.Thread | None = None
 
 def _download(url: str, destination: Path) -> tuple[str, str]:
     host, port, pinned_ip, path = pinned_destination(url)
-    parsed = urlsplit(url)
     request_path = unquote(path)
     if not request_path.startswith("/"):
         request_path = "/" + request_path
@@ -225,6 +220,8 @@ def process_claim(claim_id: str) -> None:
                             {
                                 "page": page.page,
                                 "text": page.text,
+                                "method": page.method,
+                                "confidence": page.confidence,
                                 "line_provenance": page.line_provenance,
                             }
                             for page in ocr_document.pages
@@ -278,48 +275,24 @@ def process_claim(claim_id: str) -> None:
         documents.append(_read_stored_file(row))
 
     hashes = [row["sha256"] for row in document_rows]
-    facts, details, reasons = extract_facts(documents, hashes)
-    duplicate_hashes = _collect_duplicate_hashes(claim_id, hashes)
-    flags: list[dict] = []
-    mismatches = details.get("cross_document_findings", [])
-    for mismatch in mismatches:
-        if mismatch["kind"] in {"patient_name", "age"}:
-            flags.append({
-                "check_id": "name_age_mismatch",
-                "severity": "review",
-                "compared_values": {
-                    "field": mismatch["kind"],
-                    "values": mismatch["compared_values"],
-                },
-                "affected_pages": mismatch["compared_values"],
-                "status": "open",
-            })
-    if duplicate_hashes:
-        flags.append({
-            "check_id": "duplicate_bill",
-            "severity": "review",
-            "compared_values": duplicate_hashes,
-            "affected_pages": [row["file_id"] for row in document_rows],
-            "status": "open",
-        })
-        facts.reason_codes.append("DUPLICATE_BILL")
-    if "TOTAL_MISMATCH" in reasons:
-        flags.append({
-            "check_id": "total_mismatch",
-            "severity": "review",
-            "compared_values": {
-                "stated_total": details["fields"]["total_billed"]["value"],
-                "line_total": str(sum((line.amount for line in facts.lines), Decimal("0"))),
-            },
-            "affected_pages": [line.evidence.__dict__ for line in facts.lines if line.evidence],
-            "status": "open",
-        })
-    date_flags = _date_flags(
-        details["fields"], [row["file_id"] for row in document_rows]
+    files = [
+        {
+            "file_id": row["file_id"],
+            "filename": row["filename"],
+            "sha256": row["sha256"],
+            "classification": document["classification"],
+            "page_count": row["page_count"],
+            "object_path": row["object_path"],
+        }
+        for row, document in zip(document_rows, documents)
+    ]
+    result, details, _ = evaluate_claim(
+        claim_id,
+        str(claim["policy_number"]),
+        documents,
+        hashes,
+        files=files,
     )
-    flags.extend(date_flags)
-    if date_flags:
-        facts.reason_codes.append("IMPOSSIBLE_DATES")
     # These scores are unavailable when the local render/OCR stack is absent.
     page_quality = [
         {
@@ -332,56 +305,7 @@ def process_claim(claim_id: str) -> None:
         for row in document_rows
         for page_number in range(1, max(1, row["page_count"]) + 1)
     ]
-    details["files"] = [
-        {
-            "file_id": row["file_id"],
-            "filename": row["filename"],
-            "sha256": row["sha256"],
-            "classification": document["classification"],
-            "page_count": row["page_count"],
-            "object_path": row["object_path"],
-        }
-        for row, document in zip(document_rows, documents)
-    ]
     details["page_quality"] = page_quality
-    details["flags"] = flags
-    details["policy"] = {}
-    policy = policy_for_number(claim["policy_number"])
-    decision = adjudicate(facts, policy)
-    details["policy"] = {
-        "policy_number": policy.policy_number,
-        "version": decision.policy_version,
-        "sha256": decision.policy_hash,
-        "unresolved_rules": list(policy.unresolved_rules),
-    }
-    details["reason_codes"] = decision.reason_codes
-    details["calculation_steps"] = [
-        {
-            "rule_id": step.rule_id,
-            "line_description": step.line_description,
-            "inputs": {key: str(value) for key, value in step.inputs.items()},
-            "output": str(step.output),
-            "clause_ref": step.clause_ref,
-        }
-        for step in decision.calculation_steps
-    ]
-    fields = {
-        key: details["fields"].get(key, {}).get("value")
-        for key in ("patient_name", "admission_date", "discharge_date", "diagnosis", "total_billed")
-    }
-    if fields["total_billed"] is not None:
-        fields["total_billed"] = Decimal(fields["total_billed"])
-    result = {
-        "decision": decision.decision,
-        "payable_amount": decision.payable_amount,
-        "fields": fields,
-        "fraud_flags": sorted({flag["check_id"] for flag in flags if flag["check_id"] in EVAL_FLAGS}),
-    }
-    details["adjudication_payload"] = AdjudicationPayload.from_decision(
-        decision,
-        fraud_flags=result["fraud_flags"],
-        citations=[citation.as_dict() for citation in policy.citations],
-    ).as_dict()
     db = database.connect()
     try:
         db.execute(
@@ -403,7 +327,10 @@ def process_claim(claim_id: str) -> None:
         claim_id,
         "system",
         "recommendation_created",
-        {"decision": decision.decision, "reason_codes": decision.reason_codes},
+        {
+            "decision": result.get("decision"),
+            "reason_codes": details.get("reason_codes") or [],
+        },
     )
 
 

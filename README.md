@@ -6,9 +6,9 @@ This repository contains a local-first, officer-assistance prototype for the sup
 
 - FastAPI service with durable SQLite queue/state, async worker, health/readiness endpoints, and the opt-in `POST /api/eval/claims` / status contract.
 - Strict local-file URL allowlist, redirect rejection, DNS checks and pinned IP fetch, 25 MB per-file limit, PDF/JPEG/PNG signature validation, and local file storage.
-- PyMuPDF-first PDF extraction with page/line provenance; flagged pages use the bounded `gpt-4.1-mini` vision extractor when Foundry is configured, while deterministic regex extraction and `Decimal` adjudication remain local.
+- `pypdfium2` extracts embedded PDF text and renders pages; local RapidOCR runs before optional `gpt-4.1-mini` vision on weak pages. Claim extraction and policy adjudication remain separate.
 - Section/page-preserving policy chunks and hybrid TF-IDF + optional Foundry vector retrieval using `text-embedding-3-small`.
-- Ready claims retain an immutable adjudication payload (decision, payable, Decimal-derived deductions, reasons, fraud flags, and exact citations) in protected workbench details.
+- Ready claims retain an immutable adjudication payload (decision, payable, deductions, reasons, fraud flags, and exact citations) in protected workbench details. Post-adjudication summaries/notices are generated and validated with `gpt-4.1-mini` when configured; otherwise the workbench labels its deterministic template fallback.
 - Append-only SQLite audit events, queue/detail/metrics APIs, basic local review UI, and a local **simulated** core adapter with idempotent submissions and reconciliation status.
 - Docker Compose and native Python run modes. Runtime code does not import, read, or compare against `gold_set_20.json`.
 
@@ -20,7 +20,7 @@ The loader accepts explicitly mapped `policies/<profile>/vN/rules.yaml` files ke
 
 ## Local setup
 
-Python 3.12 is recommended. PyMuPDF is a core dependency for Tier 1 document extraction. For tests, install the declared test dependencies. Foundry calls remain optional for local startup; without configured credentials, scanned/image pages remain unresolved for officer review.
+Python 3.12 is recommended. `pypdfium2` and RapidOCR provide local PDF and OCR processing. For tests, install the declared test dependencies. Foundry calls remain optional for local startup; without configured credentials, flagged pages use RapidOCR and remain unresolved for officer review if local OCR is unavailable.
 
 ```powershell
 python -m pip install -e ".[test]"
@@ -128,10 +128,10 @@ The HTML queue/detail pages are a local shell over these authenticated APIs. Do 
 
 ## Data, privacy, and known limitations
 
-- With no Foundry credentials configured, application files, derived values, SQLite state, and audit data stay in the local `DATA_DIR`/Compose volume. When configured, only flagged page images and post-adjudication language payloads are sent to the approved Foundry endpoint; clean digital pages and all adjudication remain local.
+- With no Foundry credentials configured, application files, derived values, SQLite state, and audit data stay in the local `DATA_DIR`/Compose volume. When configured, only flagged page images, bounded grounded chat context, and post-adjudication language payloads are sent to the approved Foundry endpoint; clean digital pages and all adjudication remain local.
 - `.env.example` has only safe local settings; `.env` is ignored. Never reuse sample values outside an isolated machine.
 - No request/document contents or SOAP credentials are logged. The evaluation file server suppresses access-path logs.
-- PyMuPDF is required and declared as a core dependency. Without configured Foundry credentials, unreadable pages remain unresolved for officer review rather than being sent to a different OCR engine. Handwriting/Hindi extraction quality, confidence calibration, image quality metrics, near-duplicate/tamper detection, and source-image overlays still require evaluation.
+- `pypdfium2` is required for PDF text/rendering. Without configured Foundry credentials, flagged pages use local RapidOCR when available; otherwise they remain unresolved for officer review. Handwriting/Hindi extraction quality, confidence calibration, image quality metrics, near-duplicate/tamper detection, and source-image overlays still require evaluation.
 - The policy product/member mapping is unresolved and no monetary policy profile is activated. Do not treat generated payable amounts as production recommendations.
 - The mock core does not make a SOAP request, model real latency/session expiry/retries, or evidence delivery to the real core. Production WSDL, operation mapping, session handling, credentials and reconciliation are deployment work.
 - Officer-to-claim assignment enforcement and password recovery/MFA are not implemented. Pilot data must be synthetic or approved and kept in the local/private India-resident environment.
@@ -161,7 +161,7 @@ python -m pytest -q
 python -m pytest -q --cov=copilot --cov=eval --cov-report=term-missing
 ```
 
-Tests cover Decimal policy arithmetic, citations, unresolved-policy safety, URL allowlisting, SOAP mock idempotency, SQLite audit append-only behavior, extraction/classification helpers, worker filename/date/duplicate helpers, workbench auth/actions/path safety, eval/runtime separation, conversion of the actual root gold/index schemas (including invalid-pack errors), metric scoring, and eval API/status response contracts. Dependencies, including PyMuPDF, are declared in `pyproject.toml`.
+Tests cover deterministic policy arithmetic, citations, unresolved-policy safety, URL allowlisting, SOAP mock idempotency, SQLite audit append-only behavior, extraction/classification helpers, worker filename/date/duplicate helpers, grounded chat/history and notice validation, workbench auth/actions/path safety, eval/runtime separation, conversion of the actual root gold/index schemas (including invalid-pack errors), metric scoring, and eval API/status response contracts. Dependencies, including `pypdfium2` and RapidOCR, are declared in `pyproject.toml`.
 
 See [CHANGELOG.md](CHANGELOG.md). The implementation intentionally leaves the unprovided 23 Dec change request unimplemented rather than guessing its claim type or co-pay rule.
 
@@ -169,7 +169,7 @@ See [CHANGELOG.md](CHANGELOG.md). The implementation intentionally leaves the un
 
 The repository includes a local-first OCR layer, an LLM settlement handoff layer, and a 4-agent workflow (`copilot/agents/`) inspired by `alisoliman/insurance-multi-agent` for English and Hindi health claims:
 
-- **OCR Layer (`copilot/ocr.py`)**: Uses PyMuPDF first and preserves page/line/bounding-box provenance. Only low-text, form-like, table-heavy, or otherwise flagged pages are rendered and routed through the `Tier2Extractor` interface to Foundry vision; model output feeds existing deterministic extraction, never adjudication.
+- **OCR Layer (`copilot/ocr.py`)**: Uses `pypdfium2` for embedded PDF text and rendering, runs RapidOCR before optional vision, and preserves page/line/bounding-box provenance where available. The `Tier2Extractor` interface routes only weak pages to Foundry vision when configured. Extractor methods and confidence are recorded when available; model output feeds extraction, never adjudication.
 - **LLM Handoff (`copilot/llm_handoff.py`)**: Sends only the completed deterministic decision, payable, deductions, fraud flags, and cited clauses for English/Hindi notice drafting and clause explanation. A validator rejects changed decisions, payable amounts, reason codes, or unsupported numeric claims.
 - **Multi-Agent Orchestrator (`copilot/agents/`)**:
   1. `ClaimAssessorAgent` — aggregates OCR text, detects `en` / `hi` (Devanagari) scripts, and extracts structured claim facts.
@@ -194,7 +194,7 @@ The repository includes a local-first OCR layer, an LLM settlement handoff layer
 
 - **Current local-first setup (no API keys required):**
   - Runs fully offline with Foundry unset. Configure `.env` to enable only the approved Azure deployments.
-  - Without Foundry credentials, clean digital PDFs still use PyMuPDF; scans and low-quality pages require officer review.
+  - Without Foundry credentials, clean digital PDFs use PDFium embedded-text extraction and flagged pages attempt local RapidOCR; pages with no available extraction result require officer review.
 - **Approved Microsoft Foundry integration:**
   - Set `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_CHAT_DEPLOYMENT=gpt-4.1-mini`, and `AZURE_OPENAI_EMBEDDING_DEPLOYMENT=text-embedding-3-small`.
   - No OpenAI public endpoint, Ollama, `gpt-4.1-nano`, `grok-4.3`, external search, or separate Document Intelligence resource is part of claim processing.

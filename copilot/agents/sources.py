@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
-import re
+from calendar import monthrange
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
 from copilot import narrative
+from copilot.narrative import inr
+from copilot.plan_rules import plan_for_name
 
 CENT = Decimal("0.01")
 
@@ -132,6 +135,239 @@ class NarrativeView:
     policy_rows: list[dict[str, Any]]
 
 
+def _policy_rule_rows(details: dict[str, Any]) -> list[dict[str, Any]]:
+    policy_context = details.get("policy_context") or {}
+    policy_info = details.get("policy") or {}
+    plan = plan_for_name(str(policy_context.get("plan_name") or policy_info.get("plan") or ""))
+    steps = details.get("calculation_steps") or []
+    reason_codes = [str(code) for code in details.get("reason_codes") or []]
+    citations = {
+        str(c.get("section") or c.get("section_id") or ""): c
+        for c in (policy_info.get("citations") or [])
+        if isinstance(c, dict)
+    }
+    rows: list[dict[str, Any]] = []
+
+    def add_row(
+        kind: str,
+        label: str,
+        detail: str,
+        section: str | None = None,
+        step: dict[str, Any] | None = None,
+    ) -> None:
+        clause = (step or {}).get("clause_ref") or {}
+        section_id = str(section or clause.get("section") or "")
+        citation = citations.get(section_id, {})
+        document = citation.get("document") or clause.get("document") or ""
+        page = citation.get("page") or citation.get("page_number") or clause.get("page")
+        quote = citation.get("quote") or citation.get("raw_text") or clause.get("quote") or ""
+        reference = " ".join(
+            part
+            for part in (
+                str(document),
+                f"p.{page}" if page else "",
+                f"§{section_id}" if section_id else "",
+            )
+            if part
+        )
+        rows.append(
+            {
+                "kind": kind,
+                "label": label,
+                "detail": detail,
+                "section": section_id,
+                "quote": str(quote),
+                "ref": reference,
+                "document": str(document) if document else None,
+                "page": int(page) if page is not None else None,
+            }
+        )
+
+    room_steps = [s for s in steps if s.get("rule_id") == "room_rent_proportion"]
+    if room_steps:
+        first = room_steps[0]
+        inputs = first.get("inputs") or {}
+        rate = _dec(inputs.get("room_rate"))
+        limit = _dec(inputs.get("room_limit"))
+        ratio = (
+            Decimal(str(inputs["ratio"]))
+            if inputs.get("ratio") is not None
+            else None
+        )
+        paid_pct = (ratio * Decimal("100")).quantize(CENT) if ratio is not None else None
+        linked = ", ".join(str(s.get("line_description") or "") for s in room_steps)
+        detail = (
+            f"Rate {inr(rate)} per day; limit {inr(limit)} per day; {paid_pct}% paid on linked charges."
+            if rate is not None and limit is not None and paid_pct is not None
+            else "Room-rent proportional reduction applied to linked charges."
+        )
+        if linked:
+            detail += f" Linked lines: {linked}."
+        add_row("room", "Room rent", detail, step=first)
+    elif plan is not None:
+        room_rate = _dec(policy_context.get("room_rate_per_day"))
+        sum_insured = _dec(policy_context.get("sum_insured"))
+        is_icu = str(policy_context.get("room_type") or "").casefold() == "icu"
+        percentage = plan.room_icu_percent_si if is_icu else plan.room_normal_percent_si
+        fixed_limit = plan.room_icu_limit_per_day if is_icu else plan.room_normal_limit_per_day
+        limit = (
+            (sum_insured * percentage / Decimal("100")).quantize(CENT)
+            if percentage is not None and sum_insured is not None
+            else fixed_limit
+        )
+        detail = (
+            f"Rate {inr(room_rate)} per day; limit {inr(limit)} per day; no proportional reduction triggered."
+            if room_rate is not None and limit is not None
+            else "No room-rent proportional reduction was recorded."
+        )
+        clause = plan.proportion_clause or plan.room_clause
+        add_row("room", "Room rent", detail, clause.section if clause else None)
+
+    exclusions = [s for s in steps if s.get("rule_id") == "exclusion"]
+    if exclusions:
+        names = ", ".join(str(s.get("line_description") or "item") for s in exclusions)
+        first = exclusions[0]
+        add_row(
+            "nonpayable",
+            "Non-payable items",
+            f"Excluded items: {names}.",
+            step=first,
+        )
+    elif plan is not None:
+        configured = ", ".join(plan.non_payable_keywords) or "none configured"
+        add_row(
+            "nonpayable",
+            "Non-payable items",
+            f"No non-payable line-item deduction was recorded. Named policy items include: {configured}.",
+            plan.non_payable_clause.section if plan.non_payable_clause else None,
+        )
+
+    sublimits = [s for s in steps if s.get("rule_id") == "sub_limit"]
+    if sublimits:
+        first = sublimits[0]
+        inputs = first.get("inputs") or {}
+        add_row(
+            "sublimit",
+            "Sub-limit",
+            f"Allowed before cap {inr(inputs.get('before_cap'))}; cap {inr(inputs.get('cap'))}; after cap {inr(first.get('output'))}.",
+            step=first,
+        )
+    elif plan is not None:
+        detail = (
+            f"Cataract cap {inr(plan.cataract_cap_per_eye)} per eye; no sub-limit reduction was recorded."
+            if plan.cataract_cap_per_eye is not None
+            else "No applicable claim sub-limit is configured."
+        )
+        add_row(
+            "sublimit",
+            "Sub-limit",
+            detail,
+            plan.cataract_clause.section if plan.cataract_clause else None,
+        )
+
+    copays = [s for s in steps if s.get("rule_id") == "copay"]
+    if copays:
+        first = copays[0]
+        inputs = first.get("inputs") or {}
+        base = _dec(inputs.get("allowed"))
+        after = _dec(first.get("output"))
+        withheld = (base - after) if base is not None and after is not None else None
+        add_row(
+            "copay",
+            "Co-pay",
+            f"{inputs.get('percent')}% of allowed charges ({inr(base)} base; {inr(withheld)} withheld).",
+            step=first,
+        )
+    elif plan is not None:
+        status = (
+            "Eligibility pending because member age is unavailable."
+            if "POLICY_CONTEXT_UNAVAILABLE:copay_age" in reason_codes
+            else "No co-pay deduction was recorded."
+        )
+        add_row(
+            "copay",
+            "Co-pay",
+            f"{plan.copay_percent}% co-pay. {status}",
+            plan.copay_clause.section if plan.copay_clause else None,
+        )
+
+    if plan is not None:
+        admission = policy_context.get("admission_date")
+        start = policy_context.get("policy_start_date")
+        diagnosis = " ".join(
+            str(policy_context.get(key) or "")
+            for key in ("diagnosis", "procedure")
+        ).casefold()
+        accident = bool(policy_context.get("accident"))
+        waiting_steps = [s for s in steps if s.get("rule_id") == "waiting_period"]
+        waiting_definitions = (
+            (
+                "initial_30_days",
+                plan.initial_waiting_days > 0 and not accident,
+                plan.initial_waiting_days,
+                "days",
+                plan.initial_waiting_clause,
+            ),
+            (
+                "specific_24_months",
+                plan.specific_waiting_months > 0
+                and any(term in diagnosis for term in plan.specific_waiting_diagnoses),
+                plan.specific_waiting_months,
+                "months",
+                plan.specific_waiting_clause,
+            ),
+        )
+        for code, applicable, duration, unit, clause in waiting_definitions:
+            if not applicable:
+                status = "n/a"
+            else:
+                unavailable = any(
+                    reason.startswith("POLICY_CONTEXT_UNAVAILABLE:waiting_period:")
+                    and (code == "initial_30_days" and reason.endswith(code)
+                         or code == "specific_24_months" and not reason.endswith("initial_30_days"))
+                    for reason in reason_codes
+                )
+                matched_step = next(
+                    (
+                        step for step in waiting_steps
+                        if clause is not None
+                        and (step.get("clause_ref") or {}).get("section") == clause.section
+                    ),
+                    None,
+                )
+                if matched_step:
+                    status = "applied"
+                elif unavailable or not start or not admission:
+                    status = "pending"
+                else:
+                    try:
+                        start_date = date.fromisoformat(str(start))
+                        admission_date = date.fromisoformat(str(admission))
+                        if code == "initial_30_days":
+                            threshold = start_date + timedelta(days=duration)
+                        else:
+                            index = start_date.month - 1 + duration
+                            year = start_date.year + index // 12
+                            month = index % 12 + 1
+                            threshold = date(
+                                year,
+                                month,
+                                min(start_date.day, monthrange(year, month)[1]),
+                            )
+                        status = "passed" if admission_date >= threshold else "applied"
+                    except ValueError:
+                        status = "pending"
+            add_row(
+                "waiting",
+                code.replace("_", " ").title(),
+                f"{status.capitalize()}: {duration} {unit}.",
+                clause.section if clause else None,
+                matched_step if applicable else None,
+            )
+
+    return rows
+
+
 def narrative_view(
     claim_id: str,
     policy_number: str,
@@ -176,6 +412,8 @@ def narrative_view(
         }
     pol_raw = raw.get("policy") or {}
     policy_rows = list(pol_raw.get("rows") or [])
+    if not policy_rows:
+        policy_rows = _policy_rule_rows(details)
     return NarrativeView(executive=executive, checks=checks, issues=issues, notice=notice, policy_rows=policy_rows)
 
 
@@ -260,6 +498,8 @@ class LineRow:
     reasons: list[dict[str, Any]]
     ocr_confidence: Decimal | None
     ref: str
+    file_id: str | None = None
+    page: int | None = None
 
 
 def line_rows(details: dict[str, Any]) -> list[LineRow]:
@@ -267,6 +507,8 @@ def line_rows(details: dict[str, Any]) -> list[LineRow]:
     steps = details.get("calculation_steps") or []
     payable_by_desc: dict[str, list[Decimal]] = {}
     reasons_by_desc: dict[str, list[dict[str, Any]]] = {}
+    source_descriptions = {str(line.get("description") or "") for line in raw_lines}
+    global_adjustments: list[dict[str, Any]] = []
 
     for st in steps:
         rid = str(st.get("rule_id") or "")
@@ -274,11 +516,34 @@ def line_rows(details: dict[str, Any]) -> list[LineRow]:
         out = _dec(st.get("output")) or Decimal("0.00")
         if rid == "line_payable":
             payable_by_desc.setdefault(desc, []).append(out)
-        elif rid in {"exclusion", "room_rent_proportion", "waiting_period"}:
+        elif rid in {
+            "exclusion",
+            "room_rent_proportion",
+            "waiting_period",
+            "sub_limit",
+            "copay",
+        }:
             sec = (st.get("clause_ref") or {}).get("section") or ""
-            in_b = _dec((st.get("inputs") or {}).get("billed" if rid != "waiting_period" else "before_waiting")) or Decimal("0.00")
+            input_key = {
+                "exclusion": "billed",
+                "room_rent_proportion": "billed",
+                "waiting_period": "before_waiting",
+                "sub_limit": "before_cap",
+                "copay": "allowed",
+            }[rid]
+            in_b = _dec((st.get("inputs") or {}).get(input_key)) or Decimal("0.00")
             cut_amt = (in_b - out).quantize(CENT, rounding=ROUND_HALF_UP)
-            reasons_by_desc.setdefault(desc, []).append({"rule_id": rid, "label": rid.replace("_", " ").title(), "amount": str(cut_amt), "section": str(sec)})
+            reason = {
+                "rule_id": rid,
+                "label": rid.replace("_", " ").title(),
+                "amount": str(cut_amt),
+                "section": str(sec),
+            }
+            if rid in {"sub_limit", "copay"} and desc not in source_descriptions:
+                if cut_amt > 0:
+                    global_adjustments.append(reason)
+            else:
+                reasons_by_desc.setdefault(desc, []).append(reason)
 
     rows: list[LineRow] = []
     used_idx: dict[str, int] = {}
@@ -291,6 +556,9 @@ def line_rows(details: dict[str, Any]) -> list[LineRow]:
         p_list = payable_by_desc.get(desc) or []
         payable = p_list[i] if i < len(p_list) else billed
         cut = (billed - payable).quantize(CENT, rounding=ROUND_HALF_UP)
+        reasons = list(reasons_by_desc.get(desc, []))
+        if cut > 0:
+            reasons.extend(global_adjustments)
         ev = ln.get("evidence") or {}
         fid = str(ev.get("file_id") or "")
         fname = (files_by_id.get(fid) or {}).get("filename") or fid
@@ -299,7 +567,18 @@ def line_rows(details: dict[str, Any]) -> list[LineRow]:
         ref = " ".join(part for part in (fname, f"p.{pg}" if pg else "", f"L.{lno}" if lno else "") if part)
         conf_raw = ln.get("confidence")
         conf = Decimal(str(conf_raw)) if conf_raw is not None else None
-        rows.append(LineRow(description=desc, category=str(ln.get("category") or "other"), billed=billed, payable=payable, cut=cut, reasons=reasons_by_desc.get(desc, []), ocr_confidence=conf, ref=ref))
+        rows.append(LineRow(
+            description=desc,
+            category=str(ln.get("category") or "other"),
+            billed=billed,
+            payable=payable,
+            cut=cut,
+            reasons=reasons,
+            ocr_confidence=conf,
+            ref=ref,
+            file_id=fid or None,
+            page=int(pg) if pg is not None else None,
+        ))
     return rows
 
 

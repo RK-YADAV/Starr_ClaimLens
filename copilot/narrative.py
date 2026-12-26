@@ -322,6 +322,7 @@ def build_narrative(claim_id: str, policy_number: str, result: dict[str, Any], d
         })
 
     return {
+        "generation_source": "python_template",
         "executive": executive,
         "checks": checks,
         "issues": issues,

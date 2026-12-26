@@ -69,7 +69,7 @@ def test_extract_document_with_ocr_uses_run_ocr(tmp_path: Path):
         sha256="deadbeef",
         pages=[OcrPageResult(page=1, text="Hospital Charges Grand Total 500.00", confidence=0.92)],
         available=True,
-        engine="pymupdf",
+        engine="pdfium-text",
     )
     with patch("copilot.pipeline.run_ocr", return_value=fake_result):
         pages, category, available = extract_document(sample)
@@ -90,12 +90,12 @@ def test_extract_policy_ocr_truncates_text(tmp_path: Path):
         sha256="1234",
         pages=[OcrPageResult(page=1, text="A" * 100)],
         available=True,
-        engine="pymupdf",
+        engine="pdfium-text",
     )
     with patch("copilot.ocr.run_ocr", return_value=fake_result):
         out = extract_policy_ocr(policy, max_chars=25)
     assert len(out["text"]) == 25
-    assert out["engine"] == "pymupdf"
+    assert out["engine"] == "pdfium-text"
 
 
 def test_build_settlement_payload_and_disabled_handoff(monkeypatch):
@@ -158,6 +158,8 @@ def test_foundry_notice_client_uses_strict_json_schema():
                                     "reason_codes": ["ROOM_RENT_LIMIT"],
                                     "notice_en": "Partial settlement: INR 800.00.",
                                     "notice_hi": "आंशिक निपटान: ₹800.00.",
+                                    "executive_summary_en": "The claim is partially approved for INR 800.00.",
+                                    "executive_summary_hi": "दावा आंशिक रूप से स्वीकृत है।",
                                     "clause_explanations": ["Room rent limit applies."],
                                 }
                             ),
@@ -234,6 +236,8 @@ def test_notice_mismatch_is_rejected():
                     "reason_codes": [],
                     "notice_en": "Approved for INR 900.00.",
                     "notice_hi": "स्वीकृत।",
+                    "executive_summary_en": "Approved for INR 900.00.",
+                    "executive_summary_hi": "स्वीकृत।",
                     "clause_explanations": [],
                 },
             }
@@ -267,6 +271,8 @@ def test_notice_rejects_numbers_absent_from_adjudication():
                     "reason_codes": ["ROOM_RENT_LIMIT"],
                     "notice_en": "Partial settlement: INR 801.00.",
                     "notice_hi": "आंशिक निपटान।",
+                    "executive_summary_en": "Partial settlement: INR 801.00.",
+                    "executive_summary_hi": "आंशिक निपटान।",
                     "clause_explanations": [],
                 },
             }
@@ -278,7 +284,63 @@ def test_notice_rejects_numbers_absent_from_adjudication():
     }
 
 
-def test_pymupdf_digital_pages_keep_line_provenance_and_skip_vision(
+def test_notice_validator_accepts_partial_approval_wording_and_amount_formatting():
+    payload = build_settlement_payload(
+        decision=Decision(
+            decision="partial",
+            payable_amount=Decimal("35700.00"),
+            reason_codes=["ROOM_RENT_LIMIT"],
+            calculation_steps=[],
+        ),
+    )
+
+    for notice in (
+        "Partial approval of ₹35,700.",
+        "Partially approved: ₹35,700.00 is payable.",
+    ):
+        class PartialNoticeClient:
+            def complete(self, messages):
+                return {
+                    "status": "ok",
+                    "response": {
+                        "decision": "partial",
+                        "payable_amount": "35700.00",
+                        "reason_codes": ["ROOM_RENT_LIMIT"],
+                        "notice_en": notice,
+                        "notice_hi": "दावा आंशिक रूप से स्वीकृत है।",
+                        "executive_summary_en": notice,
+                        "executive_summary_hi": "दावा आंशिक रूप से स्वीकृत है।",
+                        "clause_explanations": [],
+                    },
+                }
+
+        result = hand_over_to_llm(payload, client=PartialNoticeClient())
+        assert result["llm_result"]["status"] == "ok"
+
+    class ContradictoryNoticeClient:
+        def complete(self, messages):
+            return {
+                "status": "ok",
+                "response": {
+                    "decision": "partial",
+                    "payable_amount": "35700.00",
+                    "reason_codes": ["ROOM_RENT_LIMIT"],
+                    "notice_en": "Partial decision, but approved in full for INR 35,700.",
+                    "notice_hi": "दावा आंशिक रूप से स्वीकृत है।",
+                    "executive_summary_en": "Partial decision, but approved in full.",
+                    "executive_summary_hi": "दावा आंशिक रूप से स्वीकृत है।",
+                    "clause_explanations": [],
+                },
+            }
+
+    rejected = hand_over_to_llm(payload, client=ContradictoryNoticeClient())
+    assert rejected["llm_result"] == {
+        "status": "rejected",
+        "error": "NOTICE_DECISION_MISMATCH",
+    }
+
+
+def test_pdfium_digital_pages_keep_line_provenance_and_skip_vision(
     tmp_path: Path, monkeypatch
 ):
     path = tmp_path / "digital.pdf"
@@ -321,9 +383,35 @@ def test_pymupdf_digital_pages_keep_line_provenance_and_skip_vision(
         def __iter__(self):
             return iter([Page()])
 
+    class PdfDocument:
+        def __init__(self, _path):
+            self.pages = [Page()]
+
+        def __len__(self):
+            return len(self.pages)
+
+        def __getitem__(self, index):
+            return self.pages[index]
+
+        def close(self):
+            return None
+
+    class TextPage:
+        def __init__(self, value):
+            self.value = value
+
+        def get_text_range(self):
+            return self.value
+
+        def close(self):
+            return None
+
+    Page.get_textpage = lambda self: TextPage(text)
+
     monkeypatch.setitem(
-        sys.modules, "pymupdf", SimpleNamespace(open=lambda _path: Document())
+        sys.modules, "pypdfium2", SimpleNamespace(PdfDocument=PdfDocument)
     )
+
 
     class NeverCalledExtractor:
         def extract_batch(self, pages):
@@ -332,7 +420,7 @@ def test_pymupdf_digital_pages_keep_line_provenance_and_skip_vision(
     result = run_ocr(path, tier2_extractor=NeverCalledExtractor())
     assert result.pages[0].method == "embedded_text"
     assert result.pages[0].line_provenance[0]["line"] == 1
-    assert result.pages[0].line_provenance[0]["bbox"] is not None
+    assert result.pages[0].line_provenance[0]["bbox"] is None
 
 
 def test_scanned_page_is_sent_to_bounded_vision_extractor(
@@ -342,8 +430,9 @@ def test_scanned_page_is_sent_to_bounded_vision_extractor(
     path.write_bytes(b"pdf fixture")
 
     class Pixmap:
-        def tobytes(self, _format):
-            return b"page image"
+        def to_pil(self):
+            from PIL import Image
+            return Image.new("RGB", (612, 792), "white")
 
     class Page:
         rect = SimpleNamespace(width=612)
@@ -351,7 +440,7 @@ def test_scanned_page_is_sent_to_bounded_vision_extractor(
         def get_text(self, kind):
             return {"text": "", "dict": {"blocks": []}, "blocks": []}.get(kind)
 
-        def get_pixmap(self, **_kwargs):
+        def render(self, **_kwargs):
             return Pixmap()
 
     class Document:
@@ -364,8 +453,35 @@ def test_scanned_page_is_sent_to_bounded_vision_extractor(
         def __iter__(self):
             return iter([Page()])
 
+    class PdfDocument:
+        def __init__(self, _path):
+            self.pages = [Page()]
+
+        def __len__(self):
+            return len(self.pages)
+
+        def __getitem__(self, index):
+            return self.pages[index]
+
+        def close(self):
+            return None
+
+    class TextPage:
+        def __init__(self, value):
+            self.value = value
+
+        def get_text_range(self):
+            return self.value
+
+        def close(self):
+            return None
+
+    Page.get_textpage = lambda self: TextPage(
+        text if "text" in locals() else ""
+    )
+
     monkeypatch.setitem(
-        sys.modules, "pymupdf", SimpleNamespace(open=lambda _path: Document())
+        sys.modules, "pypdfium2", SimpleNamespace(PdfDocument=PdfDocument)
     )
     monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
     monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
@@ -405,3 +521,65 @@ def test_scanned_page_is_sent_to_bounded_vision_extractor(
     assert result.pages[0].method == "gpt-4.1-mini-vision"
     assert "Grand Total: 500.00" in result.pages[0].text
     assert "Room Rent Rs. 500.00" in result.pages[0].text
+
+
+
+def test_pdfium_uses_rapidocr_before_vision(tmp_path: Path, monkeypatch):
+    path = tmp_path / "rapid.pdf"
+    path.write_bytes(b"pdf fixture")
+
+    class TextPage:
+        def get_text_range(self):
+            return ""
+
+        def close(self):
+            return None
+
+    class Bitmap:
+        def to_pil(self):
+            from PIL import Image
+            return Image.new("RGB", (612, 792), "white")
+
+    class Page:
+        def get_textpage(self):
+            return TextPage()
+
+        def render(self, **_kwargs):
+            return Bitmap()
+
+    class PdfDocument:
+        def __init__(self, _path):
+            self.page = Page()
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _index):
+            return self.page
+
+        def close(self):
+            return None
+
+    monkeypatch.setitem(
+        sys.modules, "pypdfium2", SimpleNamespace(PdfDocument=PdfDocument)
+    )
+
+    strong_lines = [
+        {"text": "Patient Name: Asha Rao", "confidence": 0.95, "bbox": [0.1, 0.1, 0.8, 0.2], "center": [0.45, 0.15]},
+        {"text": "Grand Total: 500.00", "confidence": 0.94, "bbox": [0.1, 0.3, 0.8, 0.4], "center": [0.45, 0.35]},
+        {"text": "Room Rent Rs. 500.00", "confidence": 0.93, "bbox": [0.1, 0.5, 0.8, 0.6], "center": [0.45, 0.55]},
+    ]
+
+    monkeypatch.setattr(
+        "copilot.ocr._run_local_ocr_on_bytes",
+        lambda *_args, **_kwargs: ("rapidocr", strong_lines),
+    )
+
+    class NeverCalledExtractor:
+        def extract_batch(self, pages):
+            raise AssertionError("strong RapidOCR page was sent to vision")
+
+    result = run_ocr(path, tier2_extractor=NeverCalledExtractor())
+    assert result.pages[0].method == "local_rapidocr"
+    assert result.engine == "pdfium+rapidocr"
+    assert "Grand Total: 500.00" in result.full_text

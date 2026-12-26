@@ -165,6 +165,60 @@ class AdjudicationPayload:
             citations=tuple(dict.fromkeys(citation_entries)),
         )
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> AdjudicationPayload:
+        if not isinstance(raw, dict):
+            raise TypeError("adjudication payload must be an object")
+        decision = raw.get("decision")
+        if decision is not None and decision not in {"approve", "partial", "reject", "query"}:
+            raise ValueError("adjudication decision is invalid")
+        payable_raw = raw.get("payable_amount")
+        payable = Decimal(str(payable_raw)) if payable_raw is not None else None
+        deductions = raw.get("deduction_breakdown")
+        reason_codes = raw.get("reason_codes")
+        fraud_flags = raw.get("fraud_flags")
+        citations = raw.get("citations")
+        if not isinstance(deductions, list) or not isinstance(reason_codes, list):
+            raise TypeError("adjudication payload collections are invalid")
+        if not isinstance(fraud_flags, list) or not isinstance(citations, list):
+            raise TypeError("adjudication payload collections are invalid")
+        if any(not isinstance(value, str) for value in (*reason_codes, *fraud_flags)):
+            raise TypeError("adjudication codes must be strings")
+        deduction_rows = []
+        for item in deductions:
+            if not isinstance(item, dict) or any(
+                not isinstance(item.get(key), str)
+                for key in ("rule_id", "description", "amount")
+            ):
+                raise TypeError("adjudication deduction entry is invalid")
+            deduction_rows.append(
+                (item["rule_id"], item["description"], item["amount"])
+            )
+        citation_rows = []
+        for item in citations:
+            if not isinstance(item, dict):
+                raise TypeError("adjudication citation entry is invalid")
+            document = item.get("document")
+            page = item.get("page_number")
+            section = item.get("section_id")
+            text = item.get("raw_text", "")
+            if page is not None and not isinstance(page, int):
+                raise TypeError("adjudication citation page is invalid")
+            if any(
+                value is not None and not isinstance(value, str)
+                for value in (document, section)
+            ) or not isinstance(text, str):
+                raise TypeError("adjudication citation text is invalid")
+            citation_rows.append((document, page, section, text))
+        return cls(
+            decision=decision,
+            payable_amount=payable,
+            deduction_breakdown=tuple(deduction_rows),
+            reason_codes=tuple(reason_codes),
+            fraud_flags=tuple(fraud_flags),
+            citations=tuple(citation_rows),
+        )
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "decision": self.decision,

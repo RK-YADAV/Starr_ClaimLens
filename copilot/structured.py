@@ -277,6 +277,8 @@ def parse_room(lines: list[BillLine]) -> tuple[str | None, Decimal | None, int |
     for ln in lines:
         if ln.category in {"room", "icu"}:
             m = re.search(r"(\d+)\s*(?:days?|nights?)", ln.description, re.IGNORECASE)
+            if not m:
+                m = re.search(r"(?:x|×)\s*(\d+)\b", ln.description, re.IGNORECASE)
             days = int(m.group(1)) if m else None
             rate = (ln.amount / Decimal(days)).quantize(CENT, rounding=ROUND_HALF_UP) if days and days > 0 else ln.amount
             return ln.category, rate, days
@@ -296,18 +298,153 @@ def age_on(dob_iso: str | None, ref_iso: str | None) -> int | None:
 
 def _extract_label_values(text: str) -> dict[str, str]:
     out: dict[str, str] = {}
-    for raw_line in text.splitlines():
-        norm = _normalise_line(raw_line)
-        if not norm:
-            continue
+    lines = [_normalise_line(r) for r in text.splitlines()]
+    lines = [l for l in lines if l]
+    for i, norm in enumerate(lines):
+        norm_fixed = re.sub(r"\bsuminsured\b", "Sum Insured", norm, flags=re.IGNORECASE)
         for label in _KNOWN_LABELS:
-            m = re.search(r"\b" + re.escape(label) + r"\s*:\s*([^|]+?)(?=\s+[A-Za-z ]{2,20}:|$)", norm, re.IGNORECASE)
+            m = re.search(r"\b" + re.escape(label) + r"\s*:\s*([^|]+?)(?=\s+[A-Za-z ]{2,20}:|$)", norm_fixed, re.IGNORECASE)
             if m:
                 key = label.casefold().replace(" ", "_")
                 val = m.group(1).strip()
                 if val and key not in out:
                     out[key] = val
+                continue
+            # OCR quirk: value sits on the line immediately above a bare label ("Starr Smart Health\nPlan:")
+            if re.fullmatch(re.escape(label) + r"\s*:", norm_fixed, re.IGNORECASE) and i > 0:
+                key = label.casefold().replace(" ", "_")
+                prev = lines[i - 1].strip()
+                if prev and not prev.endswith(":") and key not in out:
+                    out[key] = prev
+    # Direct fallback for printed Starr plan names anywhere on the card
+    if "plan" not in out and "plan_name" not in out:
+        m_plan = re.search(r"\b(Starr\s+(?:Smart\s+Health|Family\s+Floater|Senior\s+Care))\b", text, re.IGNORECASE)
+        if m_plan:
+            out["plan_name"] = m_plan.group(1).strip()
     return out
+
+
+def _parse_geometric_bill_rows(
+    page: PageData,
+) -> tuple[list[BillLine], Decimal | None, list[str]]:
+    amount_pattern = re.compile(r"^(?:₹|Rs\.?|INR)?\s*(\d[\d,]*(?:[.,]\d{2})?)$", re.IGNORECASE)
+    amount_cells: list[tuple[Token, Decimal, list[float]]] = []
+    for token in page.tokens:
+        bbox = token.bbox
+        if not bbox or len(bbox) != 4 or bbox[0] < 0.55:
+            continue
+        match = amount_pattern.fullmatch(token.text.strip())
+        amount = parse_money(match.group(1)) if match else None
+        if amount is not None:
+            amount_cells.append((token, amount, bbox))
+
+    if len(amount_cells) < 2:
+        return [], None, []
+
+    descriptions = [
+        (index, token, token.bbox)
+        for index, token in enumerate(page.tokens)
+        if token.bbox
+        and len(token.bbox) == 4
+        and token.bbox[2] <= 0.65
+        and token.text.strip()
+        and not amount_pattern.fullmatch(token.text.strip())
+    ]
+    room_rate_context = next(
+        (
+            token.text.strip()
+            for token in page.tokens
+            if token.bbox
+            and len(token.bbox) == 4
+            and token.bbox[2] <= 0.65
+            and re.search(r"\b(room|icu|bed|ward)\b", token.text, re.IGNORECASE)
+            and re.search(r"(?:/|per\s+)day\b", token.text, re.IGNORECASE)
+            and re.search(r"(?:x|×)\s*\d+\b", token.text, re.IGNORECASE)
+        ),
+        None,
+    )
+    used_descriptions: set[int] = set()
+    lines: list[BillLine] = []
+    stated_total: Decimal | None = None
+    quality_signals: list[str] = []
+
+    for amount_token, amount, amount_bbox in amount_cells:
+        amount_y = (amount_bbox[1] + amount_bbox[3]) / 2
+        matches = [
+            (
+                abs(amount_y - (bbox[1] + bbox[3]) / 2),
+                index,
+                token,
+                bbox,
+            )
+            for index, token, bbox in descriptions
+            if index not in used_descriptions
+            and bbox[2] <= amount_bbox[0] + 0.02
+            and abs(amount_y - (bbox[1] + bbox[3]) / 2) <= 0.015
+        ]
+        if not matches:
+            continue
+        _, description_index, description_token, description_bbox = min(
+            matches, key=lambda item: item[0]
+        )
+        used_descriptions.add(description_index)
+        description = description_token.text.strip()
+        if re.search(
+            r"\b(grand\s+total|net\s+total|bill\s+total|total(?:\s+amount|\s+billed)?|amount\s+payable)\b",
+            description,
+            re.IGNORECASE,
+        ):
+            stated_total = amount
+            continue
+        if description.casefold() in {
+            "particulars",
+            "description",
+            "amount",
+            "qty",
+            "quantity",
+            "rate",
+            "unit price",
+        }:
+            continue
+        if (
+            room_rate_context
+            and categorise(description) in {"room", "icu"}
+            and room_rate_context.casefold() not in description.casefold()
+        ):
+            description = f"{description} {room_rate_context}"
+
+        confidence_values = [
+            value
+            for value in (description_token.confidence, amount_token.confidence)
+            if value is not None
+        ]
+        confidence = min(confidence_values) if confidence_values else None
+        if confidence is not None and confidence < 0.9:
+            quality_signals.append(f"low_conf:{description}:{confidence}")
+        evidence_bbox = [
+            min(description_bbox[0], amount_bbox[0]),
+            min(description_bbox[1], amount_bbox[1]),
+            max(description_bbox[2], amount_bbox[2]),
+            max(description_bbox[3], amount_bbox[3]),
+        ]
+        lines.append(
+            BillLine(
+                description=description,
+                amount=amount,
+                category=categorise(description),
+                evidence=Evidence(
+                    file_id=page.file_id,
+                    page=page.page,
+                    excerpt=f"{description} {amount_token.text.strip()}",
+                    bbox=evidence_bbox,
+                    line=description_token.line or None,
+                ),
+                confidence=confidence,
+                review_required=(confidence is None or confidence < 0.9),
+            )
+        )
+
+    return lines, stated_total, quality_signals
 
 
 def parse_bill(page: PageData) -> dict[str, Any]:
@@ -365,6 +502,13 @@ def parse_bill(page: PageData) -> dict[str, Any]:
                         review_required=(conf is None or conf < 0.9),
                     )
                 )
+
+    geometric_lines, geometric_total, geometric_quality = _parse_geometric_bill_rows(page)
+    if geometric_lines:
+        lines = geometric_lines
+        if geometric_total is not None:
+            stated_total = geometric_total
+        quality_signals = geometric_quality
 
     line_sum = sum((l.amount for l in lines), Decimal("0.00")).quantize(CENT, rounding=ROUND_HALF_UP)
     if stated_total is not None and lines and abs(stated_total - line_sum) > Decimal("1.00"):

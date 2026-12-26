@@ -24,8 +24,7 @@ The endpoint may be a Microsoft Foundry OpenAI v1 base URL or its `/responses`/`
 
 ## Deterministic boundaries
 
-- PyMuPDF extracts clean digital PDF text locally, retaining page and line provenance.
-- Only pages identified as scanned, table-heavy, form-like, or low-text/low-quality may be rendered and sent to the configured `gpt-4.1-mini` vision deployment. The extractor boundary supports later backend substitution without changing downstream adjudication.
+- `pypdfium2` reads embedded digital-PDF text and renders flagged pages. RapidOCR runs locally first; only pages still assessed as weak may be sent to the configured `gpt-4.1-mini` vision deployment. The extractor boundary supports later backend substitution without changing downstream adjudication.
 - Policy PDFs are chunked by section with page and raw-text metadata. The retriever combines TF-IDF and embedding cosine similarity; the retrieved citation metadata is not inferred from the embedding.
 - `Decimal` financial calculations, policy rules, fraud/consistency checks, decisions, and reason codes remain deterministic Python. The language model can only draft notices and clause explanations from the completed adjudication payload; responses that mismatch decision fields or introduce unsupported numeric values are rejected.
 - If Foundry is not configured, local deterministic operation remains available. Pages that cannot be read locally require officer review; missing evidence is never fabricated.

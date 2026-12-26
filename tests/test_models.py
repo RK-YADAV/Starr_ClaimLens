@@ -64,3 +64,16 @@ def test_adjudication_payload_is_immutable_and_keeps_exact_citations():
     serialized = payload.as_dict()
     serialized["reason_codes"].append("MUTATED")
     assert payload.reason_codes == ("ROOM_RENT_LIMIT",)
+
+
+def test_adjudication_payload_rehydrates_immutable_persisted_values():
+    payload = AdjudicationPayload(
+        decision="query",
+        payable_amount=None,
+        deduction_breakdown=(("copay", "Allowed amount", "10.00"),),
+        reason_codes=("POLICY_CONTEXT_UNAVAILABLE:waiting_period:initial_30_days",),
+        fraud_flags=("total_mismatch",),
+        citations=(("policy.pdf", 2, "3.1", "Waiting period."),),
+    )
+    restored = AdjudicationPayload.from_dict(payload.as_dict())
+    assert restored == payload

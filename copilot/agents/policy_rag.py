@@ -190,16 +190,25 @@ def chunk_policy_pdf(
     min_tokens: int = 300,
 ) -> list[PolicyChunk]:
     """Extract a policy PDF locally and return citation-preserving section chunks."""
-    try:
-        import pymupdf
-    except ImportError as exc:
-        raise RuntimeError("PyMuPDF is required to index policy PDFs") from exc
+    import pypdfium2 as pdfium  # type: ignore[import-not-found]
 
-    with pymupdf.open(path) as pdf:
-        pages = [
-            (index + 1, page.get_text("text") or "")
-            for index, page in enumerate(pdf)
-        ]
+    pdf = pdfium.PdfDocument(str(path))
+    pages: list[tuple[int, str]] = []
+    try:
+        for index in range(len(pdf)):
+            page = pdf[index]
+            text_page = page.get_textpage()
+            try:
+                text = text_page.get_text_range() or ""
+            finally:
+                close = getattr(text_page, "close", None)
+                if close:
+                    close()
+            pages.append((index + 1, text))
+    finally:
+        close = getattr(pdf, "close", None)
+        if close:
+            close()
     return chunk_policy_pages(
         path.name,
         pages,

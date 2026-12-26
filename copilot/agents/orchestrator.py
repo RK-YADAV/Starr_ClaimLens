@@ -2,15 +2,12 @@ from __future__ import annotations
 
 import re
 from datetime import date
-from decimal import Decimal
 from typing import Any
 
 from copilot.agents.policy_rag import PolicyRetriever
 from copilot.agents.state import ClaimWorkflowState
-from copilot.llm_handoff import LLMClient, build_settlement_payload, hand_over_to_llm
-from copilot.pipeline import extract_facts
-from copilot.policy import policy_for_number
-from copilot.rules import adjudicate
+from copilot.evaluate import evaluate_extracted_claim, extract_claim_facts
+from copilot.llm_handoff import LLMClient
 
 DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 LATIN_RE = re.compile(r"[A-Za-z]")
@@ -34,11 +31,13 @@ class ClaimAssessorAgent:
         combined = "\n".join(
             text
             for doc in state.documents
-            for _page, text in doc.get("pages", [])
+            for _, text in doc.get("pages", [])
             if text
         )
         state.detected_scripts = detect_scripts(combined)
-        facts, details, reasons = extract_facts(state.documents, state.file_hashes)
+        facts, details, reasons = extract_claim_facts(
+            state.documents, state.file_hashes
+        )
         state.facts = facts
         state.extraction_details = details
         state.record(
@@ -58,9 +57,15 @@ class PolicyCheckerAgent:
 
     name = "policy_checker"
 
-    def __init__(self, retriever: PolicyRetriever | None = None, top_k: int = 4) -> None:
+    def __init__(
+        self,
+        retriever: PolicyRetriever | None = None,
+        top_k: int = 4,
+        llm_client: LLMClient | None = None,
+    ) -> None:
         self.retriever = retriever
         self.top_k = top_k
+        self.llm_client = llm_client
 
     def run(self, state: ClaimWorkflowState) -> ClaimWorkflowState:
         diagnosis = ""
@@ -75,20 +80,55 @@ class PolicyCheckerAgent:
         if self.retriever:
             state.policy_chunks = self.retriever.search(query, top_k=self.top_k)
 
-        policy = policy_for_number(state.policy_number)
-        state.policy_summary = {
-            "policy_number": policy.policy_number,
-            "version": policy.version,
-            "unresolved_rules": list(policy.unresolved_rules),
-            "retrieved_clause_count": len(state.policy_chunks),
-        }
         if state.facts is not None:
-            state.decision = adjudicate(state.facts, policy)
+            hashes = state.file_hashes or [
+                str(document.get("sha256") or "") for document in state.documents
+            ]
+            files = [
+                {
+                    "file_id": document.get("file_id"),
+                    "filename": document.get("filename"),
+                    "sha256": document.get("sha256"),
+                    "classification": document.get("classification"),
+                    "page_count": max(1, len(document.get("pages") or [])),
+                }
+                for document in state.documents
+            ]
+            _, details, state.decision = evaluate_extracted_claim(
+                state.claim_id,
+                state.policy_number,
+                state.documents,
+                hashes,
+                state.facts,
+                state.extraction_details,
+                list(state.facts.reason_codes),
+                files=files,
+                record_fingerprints=False,
+                load_core_policy=False,
+                llm_client=self.llm_client,
+            )
+            state.extraction_details = details
+            state.llm_handoff = details.get("llm_handoff") or {}
+            policy = details.get("policy") or {}
+            state.policy_summary = {
+                "policy_number": policy.get("policy_number", state.policy_number),
+                "version": policy.get("version"),
+                "unresolved_rules": list(policy.get("unresolved_rules") or []),
+                "retrieved_clause_count": len(state.policy_chunks),
+            }
+        else:
+            state.policy_summary = {
+                "policy_number": state.policy_number,
+                "version": None,
+                "unresolved_rules": ["claim_facts_unavailable"],
+                "retrieved_clause_count": len(state.policy_chunks),
+            }
         state.record(
             agent=self.name,
-            status="ok" if not policy.unresolved_rules else "needs_review",
+            status="ok" if not state.policy_summary["unresolved_rules"] else "needs_review",
             summary=(
-                f"Policy {policy.policy_number} ({policy.version}); "
+                f"Policy {state.policy_summary['policy_number']} "
+                f"({state.policy_summary['version'] or 'unmapped'}); "
                 f"retrieved {len(state.policy_chunks)} clause(s); "
                 f"decision={state.decision.decision if state.decision else 'none'}."
             ),
@@ -105,7 +145,35 @@ class RiskAnalystAgent:
     def run(self, state: ClaimWorkflowState) -> ClaimWorkflowState:
         flags: list[dict[str, Any]] = []
         facts = state.facts
-        if facts is not None:
+        shared_flags = state.extraction_details.get("flags")
+        if isinstance(shared_flags, list):
+            flags.extend(
+                {
+                    "code": str(flag.get("check_id") or ""),
+                    "severity": (
+                        "medium" if flag.get("severity") == "review"
+                        else "low" if flag.get("severity") == "quality"
+                        else str(flag.get("severity") or "low")
+                    ),
+                    "message": str(flag.get("summary") or ""),
+                }
+                for flag in shared_flags
+                if isinstance(flag, dict)
+            )
+            for document in state.documents:
+                confidence = document.get("avg_confidence")
+                if isinstance(confidence, (int, float)) and confidence < 0.65:
+                    flags.append(
+                        {
+                            "code": "low_ocr_confidence",
+                            "severity": "medium",
+                            "message": (
+                                f"Low OCR confidence ({confidence:.2f}) in "
+                                f"{document.get('filename')}."
+                            ),
+                        }
+                    )
+        elif facts is not None:
             if "TOTAL_MISMATCH" in facts.reason_codes:
                 flags.append(
                     {
@@ -198,15 +266,30 @@ class CommunicationAgent:
             f"अनुमानित देय राशि: {payable_hi}। "
             f"कारण/टिप्पणी: {reasons}।"
         )
+        handoff_result = (state.llm_handoff.get("llm_result") or {})
+        generated = (
+            handoff_result.get("response")
+            if handoff_result.get("status") == "ok"
+            else None
+        )
+        generation_source = "python_template"
+        if isinstance(generated, dict):
+            en_text = str(generated.get("notice_en") or en_text)
+            hi_text = str(generated.get("notice_hi") or hi_text)
+            generation_source = "gpt-4.1-mini"
         state.communication = {
             "en": en_text,
             "hi": hi_text,
             "primary": hi_text if state.language == "hi" else en_text,
+            "generation_source": generation_source,
         }
         state.record(
             agent=self.name,
             status="ok",
-            summary=f"Drafted bilingual notice (primary={state.language}) for decision={decision}.",
+            summary=(
+                f"Drafted bilingual notice (primary={state.language}, "
+                f"source={generation_source}) for decision={decision}."
+            ),
         )
         return state
 
@@ -220,7 +303,10 @@ class ClaimLensOrchestrator:
         llm_client: LLMClient | None = None,
     ) -> None:
         self.assessor = ClaimAssessorAgent()
-        self.policy_checker = PolicyCheckerAgent(retriever=retriever)
+        self.policy_checker = PolicyCheckerAgent(
+            retriever=retriever,
+            llm_client=llm_client,
+        )
         self.risk_analyst = RiskAnalystAgent()
         self.communicator = CommunicationAgent()
         self.llm_client = llm_client
@@ -229,22 +315,6 @@ class ClaimLensOrchestrator:
         self.assessor.run(state)
         self.policy_checker.run(state)
         self.risk_analyst.run(state)
-
-        if state.facts is not None:
-            policy_doc = (
-                {
-                    "retrieved_clauses": state.policy_chunks,
-                    "text": "\n\n".join(c["text"] for c in state.policy_chunks),
-                }
-                if state.policy_chunks
-                else None
-            )
-            payload = build_settlement_payload(
-                decision=state.decision,
-                policy_document=policy_doc,
-                fraud_flags=[flag["code"] for flag in state.risk_flags],
-            )
-            state.llm_handoff = hand_over_to_llm(payload, client=self.llm_client)
 
         self.communicator.run(state)
         return state

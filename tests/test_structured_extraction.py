@@ -6,8 +6,12 @@ from copilot.structured import (
     clean_diagnosis,
     classify_page,
     extract_claim,
+    PageData,
+    parse_room,
     parse_date,
+    parse_bill,
     parse_money,
+    Token,
 )
 
 
@@ -47,3 +51,38 @@ def test_classify_page_and_extract_claim():
     assert details["policy_context"]["plan_name"] == "Starr Family Floater"
     assert facts.fields["total_billed"].value == Decimal("11000.00")
     assert reasons == []
+
+
+def test_parse_bill_pairs_separate_description_and_amount_columns():
+    page = PageData(
+        file_id="bill-1",
+        filename="bill.pdf",
+        sha256="hash",
+        page=1,
+        text=(
+            "Room rent Rs. 5000/day x 6\n"
+            "Room Rent\n30000.00\n"
+            "Medicines\n4800.00\n"
+            "Grand Total\n34800.00"
+        ),
+        tokens=[
+            Token("Room rent Rs. 5000/day x 6", bbox=[0.25, 0.28, 0.56, 0.31], cy=0.295),
+            Token("Room Rent", bbox=[0.05, 0.35, 0.25, 0.37], cy=0.36, line=2),
+            Token("30000.00", bbox=[0.76, 0.36, 0.90, 0.38], cy=0.37, line=3),
+            Token("Medicines", bbox=[0.05, 0.39, 0.30, 0.41], cy=0.40, line=4),
+            Token("4800.00", bbox=[0.76, 0.40, 0.90, 0.42], cy=0.41, line=5),
+            Token("Grand Total", bbox=[0.05, 0.51, 0.25, 0.53], cy=0.52, line=6),
+            Token("34800.00", bbox=[0.76, 0.52, 0.90, 0.54], cy=0.53, line=7),
+        ],
+    )
+
+    bill = parse_bill(page)
+
+    assert [(line.description, line.amount) for line in bill["lines"]] == [
+        ("Room Rent Room rent Rs. 5000/day x 6", Decimal("30000.00")),
+        ("Medicines", Decimal("4800.00")),
+    ]
+    assert bill["stated_total"] == Decimal("34800.00")
+    assert bill["line_sum"] == Decimal("34800.00")
+    assert bill["lines"][0].evidence.bbox == [0.05, 0.35, 0.90, 0.38]
+    assert parse_room(bill["lines"]) == ("room", Decimal("5000.00"), 6)

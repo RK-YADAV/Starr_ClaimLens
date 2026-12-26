@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import re
+from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
+import httpx
+
 from copilot.foundry import AzureOpenAIClient, response_text
-from copilot.models import AdjudicationPayload, Decision
+from copilot.models import AdjudicationPayload, CalculationStep, Decision
 
 
 NOTICE_SCHEMA: dict[str, Any] = {
@@ -16,6 +19,8 @@ NOTICE_SCHEMA: dict[str, Any] = {
         "reason_codes": {"type": "array", "items": {"type": "string"}},
         "notice_en": {"type": "string"},
         "notice_hi": {"type": "string"},
+        "executive_summary_en": {"type": "string"},
+        "executive_summary_hi": {"type": "string"},
         "clause_explanations": {"type": "array", "items": {"type": "string"}},
     },
     "required": [
@@ -24,6 +29,8 @@ NOTICE_SCHEMA: dict[str, Any] = {
         "reason_codes",
         "notice_en",
         "notice_hi",
+        "executive_summary_en",
+        "executive_summary_hi",
         "clause_explanations",
     ],
     "additionalProperties": False,
@@ -37,7 +44,9 @@ SYSTEM_PROMPT = (
     "1. STRICT FIDELITY: Copy `decision`, `payable_amount`, and `reason_codes` verbatim into the matching output fields. "
     "Never recalculate money, reinterpret policy, override a decision, invent facts, or add new reason codes.\n"
     "2. NUMERIC GUARDRAIL: Do NOT mention any numeric value, percentage, date, or currency amount that is not explicitly present in the input JSON.\n"
-    "3. CRISP COMMUNICATION (`notice_en` & `notice_hi`): Write concise, officer-ready, easy-to-scan notices covering: "
+    "3. CRISP COMMUNICATION (`executive_summary_en` and `executive_summary_hi`): Write a short claim-view summary "
+    "of the supplied decision, payable amount, deductions, and reasons. `notice_en` and `notice_hi` must be "
+    "concise, officer-ready notices covering: "
     "(a) preliminary status, (b) payable amount or hold status, (c) key blocking reasons/flags in plain language, and (d) clear next step for the officer/claimant.\n"
     "4. BILINGUAL ACCURACY: Ensure `notice_hi` uses clear, formal Hindi (Devanagari) faithfully matching `notice_en`.\n"
     "5. CLAUSE EXPLANATIONS: For each supplied cited policy clause, provide one concise sentence explaining how that clause applies to the claim.\n"
@@ -46,6 +55,54 @@ SYSTEM_PROMPT = (
 
 NUMBER_RE = re.compile(r"(?<![\w])(?:₹\s*)?-?\d[\d,]*(?:\.\d+)?")
 DECISION_RE = re.compile(r"\b(approve|approved|partial|partially|reject|rejected|query)\b", re.I)
+REASON_CODE_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
+
+
+def _canonical_numbers(text: str) -> set[str]:
+    values: set[str] = set()
+    for match in NUMBER_RE.finditer(text):
+        raw = match.group(0).replace(",", "").replace("₹", "").strip()
+        try:
+            values.add(f"{Decimal(raw):.2f}")
+        except InvalidOperation:
+            continue
+    return values
+
+
+def _decision_contradiction(text: str, decision: str) -> bool:
+    low = text.casefold()
+    if decision == "approve":
+        if re.search(r"\bpartial(?:ly)?\b", low) or "आंशिक" in low:
+            return True
+        return any(
+            phrase in low
+            for phrase in ("rejected", "not payable", "not approved", "अस्वीकृत", "स्वीकृत नहीं")
+        )
+    if decision == "partial":
+        return any(
+            phrase in low
+            for phrase in (
+                "rejected",
+                "approved in full",
+                "fully approved",
+                "पूर्ण रूप से स्वीकृत",
+                "पूरी तरह से स्वीकृत",
+                "अस्वीकृत",
+            )
+        )
+    if decision == "reject":
+        if re.search(r"\bpartial(?:ly)?\b", low) or "आंशिक" in low:
+            return True
+        if "approved" in low and "not approved" not in low:
+            return True
+        return "स्वीकृत" in low and "अस्वीकृत" not in low and "स्वीकृत नहीं" not in low
+    if decision == "query":
+        return bool(
+            re.search(r"\b(?:is|has been)\s+approved\b", low)
+            or re.search(r"\b(?:is|has been)\s+rejected\b", low)
+            or "स्वीकृत है" in low
+        )
+    return False
 
 
 def build_settlement_payload(
@@ -71,6 +128,73 @@ def build_settlement_payload(
         decision,
         fraud_flags=fraud_flags or (),
         citations=citations,
+    )
+
+
+def payload_from_claim(
+    result: dict[str, Any],
+    details: dict[str, Any],
+) -> AdjudicationPayload:
+    """Rehydrate the immutable payload stored with an already-adjudicated claim."""
+    stored = details.get("adjudication_payload")
+    if isinstance(stored, dict):
+        return AdjudicationPayload.from_dict(stored)
+
+    payable_raw = result.get("payable_amount")
+    try:
+        payable = Decimal(str(payable_raw)) if payable_raw is not None else None
+        if payable is not None and not payable.is_finite():
+            raise ValueError("stored payable amount is not finite")
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("stored payable amount is invalid") from exc
+
+    amount_keys = {
+        "exclusion": "billed",
+        "room_rent_proportion": "billed",
+        "sub_limit": "before_cap",
+        "waiting_period": "before_waiting",
+        "copay": "allowed",
+    }
+    calculation_steps = []
+    for item in details.get("calculation_steps") or []:
+        if not isinstance(item, dict):
+            raise TypeError("stored calculation step is invalid")
+        inputs = dict(item.get("inputs") or {})
+        amount_key = amount_keys.get(str(item.get("rule_id") or ""))
+        if amount_key and inputs.get(amount_key) is not None:
+            inputs[amount_key] = Decimal(str(inputs[amount_key]))
+        try:
+            output = Decimal(str(item.get("output")))
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError("stored calculation output is invalid") from exc
+        if not output.is_finite():
+            raise ValueError("stored calculation output is not finite")
+        calculation_steps.append(
+            CalculationStep(
+                rule_id=str(item.get("rule_id") or ""),
+                line_description=str(item.get("line_description") or ""),
+                inputs=inputs,
+                output=output,
+                clause_ref=item.get("clause_ref"),
+            )
+        )
+    decision = Decision(
+        decision=str(result.get("decision") or "query"),
+        payable_amount=payable,
+        reason_codes=[str(code) for code in details.get("reason_codes") or []],
+        calculation_steps=calculation_steps,
+    )
+    policy = details.get("policy") or {}
+    return AdjudicationPayload.from_decision(
+        decision,
+        fraud_flags=[
+            str(flag) for flag in result.get("fraud_flags") or []
+        ],
+        citations=[
+            citation
+            for citation in policy.get("citations") or []
+            if isinstance(citation, dict)
+        ],
     )
 
 
@@ -143,7 +267,12 @@ def _validate_notice(
         or response.get("reason_codes") != expected["reason_codes"]
     ):
         return {"status": "rejected", "error": "ADJUDICATION_FIELDS_MISMATCH"}
-    for key in ("notice_en", "notice_hi"):
+    for key in (
+        "notice_en",
+        "notice_hi",
+        "executive_summary_en",
+        "executive_summary_hi",
+    ):
         text = response.get(key)
         if not isinstance(text, str):
             return {"status": "rejected", "error": "NOTICE_TEXT_INVALID"}
@@ -154,27 +283,40 @@ def _validate_notice(
             "query": {"query"},
         }
         mentioned_decisions = {word.casefold() for word in DECISION_RE.findall(text)}
-        if payload.decision and mentioned_decisions - decision_aliases[payload.decision]:
-            return {"status": "rejected", "error": "NOTICE_DECISION_MISMATCH"}
+        if payload.decision:
+            unexpected = mentioned_decisions - decision_aliases[payload.decision]
+            if payload.decision == "partial" and mentioned_decisions & {
+                "partial",
+                "partially",
+            }:
+                unexpected.discard("approve")
+                unexpected.discard("approved")
+            if unexpected:
+                return {"status": "rejected", "error": "NOTICE_DECISION_MISMATCH"}
+            if _decision_contradiction(text, payload.decision):
+                return {"status": "rejected", "error": "NOTICE_DECISION_MISMATCH"}
     explanations = response.get("clause_explanations")
     if not isinstance(explanations, list) or any(
         not isinstance(item, str) for item in explanations
     ):
         return {"status": "rejected", "error": "CLAUSE_EXPLANATIONS_INVALID"}
 
-    allowed_numbers = {
-        match.group(0).replace(",", "").replace("₹", "").strip()
-        for match in NUMBER_RE.finditer(json.dumps(expected, ensure_ascii=False))
-    }
+    allowed_numbers = _canonical_numbers(json.dumps(expected, ensure_ascii=False))
     generated_text = " ".join(
-        [response["notice_en"], response["notice_hi"], *explanations]
+        [
+            response["notice_en"],
+            response["notice_hi"],
+            response["executive_summary_en"],
+            response["executive_summary_hi"],
+            *explanations,
+        ]
     )
-    generated_numbers = {
-        match.group(0).replace(",", "").replace("₹", "").strip()
-        for match in NUMBER_RE.finditer(generated_text)
-    }
+    generated_numbers = _canonical_numbers(generated_text)
     if not generated_numbers.issubset(allowed_numbers):
         return {"status": "rejected", "error": "NOTICE_NUMBER_MISMATCH"}
+    allowed_codes = set(expected["reason_codes"]) | set(expected["fraud_flags"])
+    if not set(REASON_CODE_RE.findall(generated_text)).issubset(allowed_codes):
+        return {"status": "rejected", "error": "NOTICE_REASON_CODE_MISMATCH"}
     return {"status": "ok", "response": response}
 
 
@@ -185,18 +327,32 @@ def hand_over_to_llm(
     """Draft language only after adjudication; reject any changed deterministic fields."""
     messages = build_settlement_messages(payload)
     if client is None:
-        foundry = AzureOpenAIClient.from_environment()
-        if foundry:
-            client = FoundryNoticeClient(foundry)
-        else:
-            client = DisabledLLMClient()
+        try:
+            foundry = AzureOpenAIClient.from_environment()
+            if foundry:
+                client = FoundryNoticeClient(foundry)
+            else:
+                client = DisabledLLMClient()
+        except ValueError:
+            return {
+                "llm_mode": "disabled",
+                "payload": payload.as_dict(),
+                "llm_result": {"status": "unavailable", "error": "LLM_CONFIGURATION_INVALID"},
+            }
     if payload.decision is None:
         return {
             "llm_mode": "disabled",
             "payload": payload.as_dict(),
             "llm_result": {"status": "disabled", "error": "ADJUDICATION_REQUIRED"},
         }
-    result = client.complete(messages)
+    try:
+        result = client.complete(messages)
+    except httpx.HTTPError:
+        result = {"status": "unavailable", "error": "LLM_REQUEST_FAILED"}
+    except (ValueError, json.JSONDecodeError):
+        result = {"status": "unavailable", "error": "LLM_RESPONSE_INVALID"}
+    if not isinstance(result, dict):
+        result = {"status": "unavailable", "error": "LLM_RESPONSE_INVALID"}
     validation = (
         _validate_notice(payload, result.get("response"))
         if result.get("status") == "ok"

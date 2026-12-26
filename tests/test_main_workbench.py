@@ -97,6 +97,12 @@ def test_eval_hook_disabled_and_duplicate_conflict(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "stop_worker", lambda: None)
 
     with TestClient(main.app, base_url="http://testserver") as client:
+        root_page = client.get("/")
+        index_page = client.get("/index.html")
+        assert root_page.status_code == 200
+        assert index_page.status_code == 200
+        assert "Starr Claims Copilot" in root_page.text
+        assert "Starr Claims Copilot" in index_page.text
         assert client.post(
             "/api/eval/claims",
             json={
@@ -147,6 +153,75 @@ def test_workbench_actions_field_correction_and_resubmission(tmp_path, monkeypat
         admin = _login(client, "admin", BOOTSTRAP_PASSWORD)
         csrf = admin["csrf_token"]
         _seed_ready_claim("WB-1")
+        claim_view = client.get("/workbench/claims/WB-1")
+        assert claim_view.status_code == 200
+        assert claim_view.json()["narrative"]["generation_source"] == "python_template"
+        full_view = client.get("/workbench/claims/WB-1/view")
+        assert full_view.status_code == 200
+        assert "EXECUTIVE SUMMARY (template-generated)" in full_view.text
+        assert "Not scored" in full_view.text
+        assert "Decimal" not in full_view.text
+        chat = client.post(
+            "/workbench/claims/WB-1/chat",
+            headers={"X-CSRF-Token": csrf},
+            json={"question": "Why is this claim held?", "history": [], "language": "en"},
+        )
+        assert chat.status_code == 200, chat.text
+        assert "WB-1" in chat.json()["answer"]
+        invalid_history = client.post(
+            "/workbench/claims/WB-1/chat",
+            headers={"X-CSRF-Token": csrf},
+            json={
+                "question": "Why?",
+                "history": [{"role": "user", "text": "again"}] * 7,
+                "language": "en",
+            },
+        )
+        assert invalid_history.status_code == 422
+        oversized_turn = client.post(
+            "/workbench/claims/WB-1/chat",
+            headers={"X-CSRF-Token": csrf},
+            json={
+                "question": "Why?",
+                "history": [{"role": "assistant", "text": "x" * 2001}],
+                "language": "en",
+            },
+        )
+        assert oversized_turn.status_code == 422
+        monkeypatch.setattr(
+            main,
+            "hand_over_to_llm",
+            lambda payload: {
+                "llm_mode": "injected",
+                "payload": payload.as_dict(),
+                "llm_result": {
+                    "status": "ok",
+                    "model": "gpt-4.1-mini",
+                    "response": {
+                        "executive_summary_en": "LLM summary for WB-1.",
+                        "executive_summary_hi": "WB-1 का सारांश।",
+                        "notice_en": "Approved for INR 100.00.",
+                        "notice_hi": "₹100.00 स्वीकृत।",
+                        "clause_explanations": [],
+                    },
+                },
+            },
+        )
+        generated = client.post(
+            "/workbench/claims/WB-1/generate-summary",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert generated.status_code == 200, generated.text
+        assert generated.json()["status"] == "ok"
+        llm_claim = client.get("/workbench/claims/WB-1").json()
+        assert llm_claim["narrative"]["generation_source"] == "gpt-4.1-mini"
+        assert llm_claim["narrative"]["executive"]["paragraphs"] == [
+            "LLM summary for WB-1."
+        ]
+        llm_view = client.get("/workbench/claims/WB-1/view")
+        assert "EXECUTIVE SUMMARY (gpt-4.1-mini)" in llm_view.text
+        assert "LLM summary for WB-1." in llm_view.text
+        assert "LLM Draft Notice (EN / HI)" in llm_view.text
 
         assert client.post(
             "/workbench/claims/WB-1/actions",

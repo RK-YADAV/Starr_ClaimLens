@@ -8,18 +8,18 @@
 
 ## 1. Architectural Principles
 1. **Deterministic core first:** All monetary calculations (`Decimal`), policy rules, fraud/consistency checks, and policy citations remain 100% deterministic in Python.
-2. **Tiered extraction, no separate `FormRecognizer` resource:** Use `PyMuPDF` locally for clean digital PDFs; route only scanned/table-heavy/low-confidence pages (rendered as images) to **`gpt-4.1-mini` vision**.
+2. **Tiered extraction, no separate `FormRecognizer` resource:** Use `pypdfium2` locally for embedded PDF text and rendering, run local **RapidOCR** on scanned/table-heavy/low-confidence pages first, and route only weak pages to **`gpt-4.1-mini` vision** when configured.
 3. **Hybrid policy retrieval with strict citations:** Pair deterministic/TF-IDF lookup with **`text-embedding-3-small`** over section-chunked policy PDFs (300–800 tokens/chunk) while keeping exact `section_id`, `page_number`, and `raw_text` metadata bound to every result.
 4. **Strict LLM boundary:** `gpt-4.1-mini` handles **only** Tier 2 visual-to-JSON extraction and post-adjudication bilingual (EN/HI) notice/explanation drafting. It never computes payable amounts or overrides policy rules.
 
 ## 2. End-to-End Pipeline
 
 ### Stage 1: Ingestion & Tiered Document Extraction (`ClaimAssessorAgent`)
-- **Tier 1 (Default — Clean Digital PDFs):** Extract text and page/line provenance locally using `PyMuPDF`.
+- **Tier 1 (Default — Clean Digital PDFs):** Read embedded text and preserve page/line provenance using `pypdfium2`.
 - **Tier 2 (Scanned / Table-Heavy / Low-Confidence Pages):**
-  - Render only the flagged pages to images via `PyMuPDF` inside the async worker.
-  - Send those images in bounded batches of at most five to **`gpt-4.1-mini` (vision)** via `AZURE_OPENAI_ENDPOINT` with a strict JSON schema prompt to extract structured fields, line items, and totals.
-  - Keep a clean `Tier2Extractor` interface so local `PaddleOCR`/`Docling` or an explicitly approved future service can be swapped in later without touching downstream logic. Do not provision or wire a separate Form Recognizer/Document Intelligence resource.
+  - Render only flagged PDF pages via `pypdfium2`; run local RapidOCR before considering hosted extraction. Images use the same RapidOCR-first page flow.
+  - Send only pages still assessed as weak to **`gpt-4.1-mini` (vision)** in bounded batches through `AZURE_OPENAI_ENDPOINT`, using a strict JSON schema for structured fields, line items, and totals.
+  - Keep a clean `Tier2Extractor` interface so Azure AI Content Understanding (`prebuilt-read`) or local `PaddleOCR`/`Docling` can be plugged in later if approved. Do not provision or wire a separate Form Recognizer/Document Intelligence resource.
 
 ### Stage 2: Hybrid Policy Retrieval & Deterministic Adjudication (`PolicyCheckerAgent` & `RiskAnalystAgent`)
 - **Policy Indexing & Retrieval (`PolicyRetriever`):**
