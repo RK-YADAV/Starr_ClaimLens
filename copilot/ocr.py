@@ -308,9 +308,9 @@ def _run_local_ocr_on_bytes(
     # Support both rapidocr>=3 (object with .boxes/.txts/.scores) and tuple return
     items: list[tuple[Any, str, float]] = []
     if hasattr(raw, "boxes") and hasattr(raw, "txts") and hasattr(raw, "scores"):
-        boxes = raw.boxes or []
-        txts = raw.txts or []
-        scores = raw.scores or []
+        boxes = raw.boxes if raw.boxes is not None else []
+        txts = raw.txts if raw.txts is not None else []
+        scores = raw.scores if raw.scores is not None else []
         for b, t, s in zip(boxes, txts, scores):
             items.append((b, str(t).strip(), float(s)))
     elif isinstance(raw, tuple) and raw and isinstance(raw[0], list):
@@ -438,11 +438,37 @@ def _ocr_pdf(
                         ],
                     )
 
+        used_rapidocr = False
         used_tier2_unavailable = False
         for index, page_result in enumerate(pages):
             if page_result is not None:
                 continue
             page_number = index + 1
+            # Try local RapidOCR first on the rendered page
+            try:
+                import pymupdf
+                with pymupdf.open(path) as doc_r:
+                    pm = doc_r[index].get_pixmap(dpi=render_dpi, alpha=False)
+                    eng, lines = _run_local_ocr_on_bytes(pm.tobytes("png"), pm.width, pm.height)
+            except Exception:
+                eng, lines = None, []
+            if eng and lines:
+                used_rapidocr = True
+                confs = [float(l["confidence"]) for l in lines if l.get("confidence") is not None]
+                mean_conf = (sum(confs) / len(confs)) if confs else None
+                page_text = "\n".join(l["text"] for l in lines)
+                score, band = _score_quality(mean_conf, page_text, cfg)
+                pages[index] = OcrPageResult(
+                    page=page_number,
+                    text=page_text,
+                    confidence=round(mean_conf, 4) if mean_conf is not None else None,
+                    quality_score=score,
+                    quality_band=band,
+                    method=f"local_{eng}",
+                    dpi=render_dpi,
+                    line_provenance=lines,
+                )
+                continue
             used_tier2_unavailable = tier2_extractor is None
             pages[index] = OcrPageResult(
                 page=page_number,
@@ -454,13 +480,14 @@ def _ocr_pdf(
                 dpi=render_dpi,
             )
         if pages:
-            engine = (
-                "pymupdf+gpt-4.1-mini-vision"
-                if used_vision
-                else "pymupdf+tier2_unavailable"
-                if used_tier2_unavailable
-                else "pymupdf"
-            )
+            parts = ["pymupdf"]
+            if used_rapidocr:
+                parts.append("rapidocr")
+            if used_vision:
+                parts.append("gpt-4.1-mini-vision")
+            if used_tier2_unavailable and not used_rapidocr and not used_vision:
+                parts.append("tier2_unavailable")
+            engine = "+".join(parts)
             return OcrDocumentResult(
                 path=str(path),
                 filename=path.name,
@@ -488,6 +515,39 @@ def _ocr_image(
     tier2_extractor: Tier2Extractor | None = None,
 ) -> OcrDocumentResult:
     digest = _sha256(path)
+    img_bytes = path.read_bytes()
+    # Try local RapidOCR first for images
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+        import io
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            w, h = im.size
+    except Exception:
+        w, h = 1, 1
+    eng, lines = _run_local_ocr_on_bytes(img_bytes, float(w), float(h))
+    if eng and lines and not _is_weak_page(lines):
+        confs = [float(l["confidence"]) for l in lines if l.get("confidence") is not None]
+        mean_conf = (sum(confs) / len(confs)) if confs else None
+        page_text = "\n".join(l["text"] for l in lines)
+        score, band = _score_quality(mean_conf, page_text)
+        return OcrDocumentResult(
+            path=str(path),
+            filename=path.name,
+            sha256=digest,
+            pages=[
+                OcrPageResult(
+                    page=1,
+                    text=page_text,
+                    confidence=round(mean_conf, 4) if mean_conf is not None else None,
+                    quality_score=score,
+                    quality_band=band,
+                    method=f"local_{eng}",
+                    line_provenance=lines,
+                )
+            ],
+            available=True,
+            engine=eng,
+        )
     if tier2_extractor is not None:
         image_type = "image/png" if path.suffix.casefold() == ".png" else "image/jpeg"
         extracted = tier2_extractor.extract_batch(

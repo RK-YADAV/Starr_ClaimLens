@@ -373,11 +373,24 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
                 "avg_confidence": ocr_doc.avg_confidence,
             }
         )
+        stored_ocr_json = json.dumps(
+            {
+                "pages": [
+                    {
+                        "page": p.page,
+                        "text": p.text,
+                        "line_provenance": p.line_provenance,
+                    }
+                    for p in ocr_doc.pages
+                ]
+            },
+            ensure_ascii=False,
+        )
         db = database.connect()
         try:
             db.execute(
                 "UPDATE stored_files SET classification = ?, text_content = ?, page_count = ? WHERE file_id = ?",
-                (classification, ocr_doc.full_text, max(1, len(ocr_doc.pages)), row["file_id"]),
+                (classification, stored_ocr_json, max(1, len(ocr_doc.pages)), row["file_id"]),
             )
             db.commit()
         finally:
@@ -897,12 +910,25 @@ def workbench_queue(
                 bucket = "needs_review"
             else:
                 bucket = "ready"
+            ctx_map = details.get("policy_context") or {}
+            res_fields = result.get("fields") or {}
             item["age_minutes"] = age_min
             item["is_stuck"] = is_stuck
             item["bucket"] = bucket
             item["needs_review"] = needs_review
             item["flag_count"] = len(flags)
             item["avg_confidence"] = avg_conf
+            item["patient_name"] = res_fields.get("patient_name") or ctx_map.get("member_name")
+            item["member_age"] = ctx_map.get("member_age")
+            item["diagnosis"] = res_fields.get("diagnosis")
+            item["total_billed"] = res_fields.get("total_billed")
+            item["hospital"] = ctx_map.get("hospital")
+            item["plan_name"] = ctx_map.get("plan_name")
+            item["flag_types"] = sorted({str(f.get("check_id")) for f in flags if isinstance(f, dict) and f.get("check_id")})
+            item["open_items"] = len(flags) + sum(
+                1 for r in (details.get("reason_codes") or [])
+                if str(r).startswith("POLICY_CONTEXT_UNAVAILABLE")
+            )
             item["low_quality_pages"] = low_pages
             item["decision"] = result.get("decision")
             item["payable_amount"] = result.get("payable_amount")
@@ -943,6 +969,11 @@ def workbench_claim(
             "notice": full_n["notice"],
             "issues": full_n["issues"],
         }
+    from copilot.agents import sources as agent_sources
+    reason_labels = {
+        c: agent_sources.reason_label(str(c))
+        for c in ((details or {}).get("reason_codes") or [])
+    }
     return _decimal_json_response({
         "claim_id": claim_id,
         "policy_number": row["policy_number"],
@@ -950,6 +981,7 @@ def workbench_claim(
         "result": result,
         "details": details,
         "narrative": narr,
+        "reason_labels": reason_labels,
         "audit": database.audit_for(claim_id),
         "soap_simulated": os.getenv("SOAP_MODE", "mock") == "mock",
     })
@@ -1941,6 +1973,89 @@ body {{
 .metric-value {{
   font-size: 1.65rem;
   color: #0f172a;
+  font-variant-numeric: tabular-nums;
+}}
+.insights-row {{
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin-bottom: 1.15rem;
+}}
+.insight-card {{
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 1rem 1.15rem;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}}
+.insight-title {{
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #64748b;
+  margin: 0 0 0.55rem;
+}}
+.insight-big {{
+  font-size: 1.55rem;
+  font-weight: 700;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+  margin-bottom: 0.55rem;
+}}
+.bar-row {{
+  display: grid;
+  grid-template-columns: 88px 1fr auto;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.78rem;
+  margin-bottom: 0.38rem;
+}}
+.bar-track {{
+  height: 7px;
+  background: #e2e8f0;
+  border-radius: 999px;
+  overflow: hidden;
+}}
+.bar-fill {{
+  height: 100%;
+  border-radius: 999px;
+  background: #0d6b80;
+}}
+.bar-fill.risk {{ background: #dc2626; }}
+.bar-fill.muted {{ background: #64748b; }}
+.bar-val {{
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: #0f172a;
+}}
+.core-kv {{
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.8rem;
+  padding: 0.25rem 0;
+  border-bottom: 1px solid #f1f5f9;
+}}
+.core-kv:last-child {{ border-bottom: 0; }}
+.core-kv span:last-child {{
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}}
+.pill-core-ok {{
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  background: #dcfce7;
+  color: #15803d;
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  margin-bottom: 0.45rem;
+}}
+.tabular {{ font-variant-numeric: tabular-nums; }}
+@media (max-width: 1100px) {{
+  .insights-row {{ grid-template-columns: 1fr; }}
 }}
 #queue-panel.panel, .detail-panel.panel {{
   background: #fff;
@@ -2051,6 +2166,27 @@ body {{
       </button>
     </section>
 
+    <section class="insights-row" id="insights-row" aria-label="Queue insights">
+      <div class="insight-card">
+        <p class="insight-title">Claim exposure</p>
+        <div class="insight-big" id="ins-payable-total">₹0.00 L</div>
+        <div class="bar-row"><span>Claimed</span><div class="bar-track"><div class="bar-fill muted" id="ins-bar-billed" style="width:100%"></div></div><span class="bar-val" id="ins-billed-val">₹0.00 L</span></div>
+        <div class="bar-row"><span>Payable</span><div class="bar-track"><div class="bar-fill" id="ins-bar-payable" style="width:0%"></div></div><span class="bar-val" id="ins-payable-val">₹0.00 L</span></div>
+      </div>
+      <div class="insight-card">
+        <p class="insight-title">Exception flags</p>
+        <div id="ins-flags-list"><p class="muted" style="font-size:.82rem;margin:0">Loading risk signals…</p></div>
+      </div>
+      <div class="insight-card">
+        <p class="insight-title">Core system / SOAP</p>
+        <div class="pill-core-ok" id="ins-core-badge">Connected (local)</div>
+        <div class="core-kv"><span>Policies synced</span><span id="ins-core-policies">0</span></div>
+        <div class="core-kv"><span>Accepted / delivered</span><span id="ins-core-accepted">0</span></div>
+        <div class="core-kv"><span>Pending / waiting</span><span id="ins-core-pending">0</span></div>
+        <div class="core-kv"><span>Failed / discrepancies</span><span id="ins-core-failed">0</span></div>
+      </div>
+    </section>
+
     <section class="panel login-split hidden" id="login-panel" aria-labelledby="login-title">
       <div class="login-brand">
         <div class="login-brand-logo">
@@ -2118,7 +2254,7 @@ body {{
         <div class="table-wrap">
           <table id="queue-table" class="hidden">
             <thead>
-              <tr><th>Claim</th><th>Policy</th><th>Status</th><th>Confidence</th><th>Details</th><th>Opened</th><th>Action</th></tr>
+              <tr><th>Claim &amp; Patient</th><th>Treatment</th><th>Recommendation</th><th>Signals</th><th>Status</th><th>Action</th></tr>
             </thead>
             <tbody id="rows"></tbody>
           </table>
@@ -2280,6 +2416,8 @@ body {{
       const matchesSearch = !search ||
         String(claim.claim_id || '').toLocaleLowerCase().includes(search) ||
         String(claim.policy_number || '').toLocaleLowerCase().includes(search) ||
+        String(claim.patient_name || '').toLocaleLowerCase().includes(search) ||
+        String(claim.diagnosis || '').toLocaleLowerCase().includes(search) ||
         String(claim.error_code || '').toLocaleLowerCase().includes(search);
       const matchesStatus = !selectedStatus || claim.status === selectedStatus;
       return matchesSearch && matchesStatus && matchesBucket(claim);
@@ -2346,21 +2484,119 @@ body {{
       detailSpan.textContent = notes.length ? notes.join(' · ') : '—';
       detailsTd.appendChild(detailSpan);
 
+      const fmtInr = (v) => {{
+        if (v === null || v === undefined || v === '') return '—';
+        const n = Number(v);
+        return Number.isFinite(n) ? '₹' + n.toLocaleString('en-IN', {{ maximumFractionDigits: 2 }}) : String(v);
+      }};
+      const ageAgo = (m) => {{
+        const mins = Number(m || 0);
+        if (mins < 60) return 'updated ' + mins + 'm ago';
+        const hrs = Math.floor(mins / 60);
+        if (hrs < 24) return 'updated ' + hrs + 'h ago';
+        return 'updated ' + Math.floor(hrs / 24) + 'd ago';
+      }};
+
+      const cpTd = document.createElement('td');
+      const idEl = document.createElement('div');
+      idEl.className = 'claim-id';
+      idEl.textContent = claim.claim_id;
+      const pEl = document.createElement('div');
+      pEl.style.fontSize = '.8rem';
+      pEl.style.color = '#334155';
+      const ageTxt = claim.member_age ? ', ' + claim.member_age + 'y' : '';
+      pEl.textContent = (claim.patient_name || 'Patient pending') + ageTxt + ' · ' + (claim.policy_number || '');
+      const subEl = document.createElement('div');
+      subEl.className = 'muted';
+      subEl.style.fontSize = '.72rem';
+      subEl.textContent = (claim.plan_name ? claim.plan_name + ' · ' : '') + ageAgo(claim.age_minutes);
+      cpTd.append(idEl, pEl, subEl);
+
+      const trTd = document.createElement('td');
+      const dxEl = document.createElement('div');
+      dxEl.style.fontWeight = '600';
+      dxEl.style.fontSize = '.84rem';
+      dxEl.textContent = claim.diagnosis || '—';
+      const hospEl = document.createElement('div');
+      hospEl.className = 'muted';
+      hospEl.style.fontSize = '.74rem';
+      hospEl.textContent = claim.hospital || '';
+      trTd.append(dxEl, hospEl);
+
+      const recTd = document.createElement('td');
+      const decPill = document.createElement('span');
+      const dec = String(claim.decision || 'query').toLowerCase();
+      decPill.style.display = 'inline-block';
+      decPill.style.padding = '.12rem .5rem';
+      decPill.style.borderRadius = '999px';
+      decPill.style.fontSize = '.7rem';
+      decPill.style.fontWeight = '700';
+      decPill.style.marginBottom = '.2rem';
+      if (dec === 'query') {{ decPill.style.background = '#fef3c7'; decPill.style.color = '#b45309'; }}
+      else if (dec === 'partial') {{ decPill.style.background = '#e0f2fe'; decPill.style.color = '#0369a1'; }}
+      else if (dec === 'approve') {{ decPill.style.background = '#dcfce7'; decPill.style.color = '#15803d'; }}
+      else {{ decPill.style.background = '#fee2e2'; decPill.style.color = '#b91c1c'; }}
+      decPill.textContent = dec.charAt(0).toUpperCase() + dec.slice(1);
+      const payEl = document.createElement('div');
+      payEl.className = 'tabular';
+      payEl.style.fontWeight = '700';
+      payEl.style.fontSize = '.84rem';
+      payEl.textContent = fmtInr(claim.payable_amount);
+      const billEl = document.createElement('div');
+      billEl.className = 'muted tabular';
+      billEl.style.fontSize = '.71rem';
+      billEl.textContent = claim.total_billed ? 'of ' + fmtInr(claim.total_billed) + ' billed' : '';
+      recTd.append(decPill, payEl, billEl);
+
+      const sigTd = document.createElement('td');
+      const ftypes = Array.isArray(claim.flag_types) ? claim.flag_types : [];
+      if (ftypes.length) {{
+        ftypes.forEach((ft) => {{
+          const s = document.createElement('span');
+          s.style.display = 'inline-block';
+          s.style.background = '#fee2e2';
+          s.style.color = '#b91c1c';
+          s.style.padding = '.14rem .45rem';
+          s.style.borderRadius = '999px';
+          s.style.fontSize = '.7rem';
+          s.style.fontWeight = '600';
+          s.style.marginRight = '.25rem';
+          s.textContent = ft.replaceAll('_', ' ');
+          sigTd.appendChild(s);
+        }});
+      }} else if (claim.open_items > 0) {{
+        const s = document.createElement('span');
+        s.style.color = '#b45309';
+        s.style.fontSize = '.75rem';
+        s.style.fontWeight = '600';
+        s.textContent = claim.open_items + ' open item' + (claim.open_items === 1 ? '' : 's');
+        sigTd.appendChild(s);
+      }} else {{
+        const s = document.createElement('span');
+        s.style.color = '#15803d';
+        s.style.fontSize = '.75rem';
+        s.style.fontWeight = '600';
+        s.textContent = '✓ Clean';
+        sigTd.appendChild(s);
+      }}
+
+      const statusConfTd = document.createElement('td');
+      const badge = document.createElement('span');
+      const displayBucket = claim.is_stuck ? 'stuck' : claim.status;
+      badge.className = statusClass(displayBucket);
+      badge.textContent = String(claim.status || '').replaceAll('_', ' ');
+      statusConfTd.appendChild(badge);
+      if (confTd.firstElementChild) {{
+        confTd.firstElementChild.style.marginTop = '.3rem';
+        statusConfTd.appendChild(confTd.firstElementChild);
+      }}
+
       const cells = [
-        Object.assign(document.createElement('td'), {{ className: 'claim-id', textContent: claim.claim_id }}),
-        Object.assign(document.createElement('td'), {{ textContent: claim.policy_number }}),
-        (() => {{
-          const td = document.createElement('td');
-          const badge = document.createElement('span');
-          const displayBucket = claim.is_stuck ? 'stuck' : claim.status;
-          badge.className = statusClass(displayBucket);
-          badge.textContent = String(claim.status || '').replaceAll('_', ' ');
-          td.appendChild(badge);
-          return td;
-        }})(),
-        confTd,
-        detailsTd,
-        Object.assign(document.createElement('td'), {{ className: 'muted', textContent: formatOpened(claim.created_at) }}),
+        cpTd,
+        trTd,
+        recTd,
+        sigTd,
+        statusConfTd,
         (() => {{
           const td = document.createElement('td');
           const link = document.createElement('a');
@@ -2876,20 +3112,40 @@ def _build_document_diagnostics(
         is_image = media.startswith("image/") or name.lower().endswith((".jpg", ".jpeg", ".png"))
         chars_per_page = char_count / page_count
 
+        from copilot.agents import sources as _ocr_src
+        parsed_ocr_pages = _ocr_src.ocr_pages(text)
+        line_confs = [
+            float(ln.confidence)
+            for pg in parsed_ocr_pages
+            for ln in pg.lines
+            if ln.confidence is not None
+        ]
+        real_mean_conf = (sum(line_confs) / len(line_confs)) if line_confs else None
+        has_local_ocr = bool(line_confs)
+
         if is_image:
             doc_type = "Scanned Image"
-            extractor_used = "gpt-4.1-mini-vision"
-            routing_reason = "Image upload routed directly to Tier 2 (gpt-4.1-mini-vision) because no embedded PDF text layer exists."
-            base_score = 0.84 if char_count > 40 else 0.55
+            extractor_used = "Local OCR (RapidOCR, offline)" if has_local_ocr else "gpt-4.1-mini-vision"
+            routing_reason = (
+                f"Read locally on this server with RapidOCR ({len(line_confs)} line(s), mean confidence {real_mean_conf * 100:.1f}%)."
+                if has_local_ocr and real_mean_conf is not None
+                else "Image upload routed to Tier 2 (gpt-4.1-mini-vision) because no embedded PDF text layer exists."
+            )
+            base_score = real_mean_conf if real_mean_conf is not None else (0.84 if char_count > 40 else 0.55)
+        elif has_local_ocr and real_mean_conf is not None:
+            doc_type = "Scanned PDF"
+            extractor_used = "Local OCR (RapidOCR, offline)"
+            routing_reason = f"Read locally on this server with RapidOCR ({len(line_confs)} line(s), mean confidence {real_mean_conf * 100:.1f}%)."
+            base_score = real_mean_conf
         elif chars_per_page >= 80:
             doc_type = "Digital PDF"
-            extractor_used = "PyMuPDF (Tier 1)"
-            routing_reason = f"Processed locally with Tier 1 (PyMuPDF): clean embedded text layer ({int(chars_per_page)} chars/page)."
+            extractor_used = "PyMuPDF (embedded text)"
+            routing_reason = f"Clean embedded text layer read locally with PyMuPDF ({int(chars_per_page)} chars/page)."
             base_score = 0.96
         else:
             doc_type = "Scanned PDF"
-            extractor_used = "gpt-4.1-mini-vision"
-            routing_reason = f"Escalated from Tier 1 (PyMuPDF) because text density was {int(chars_per_page)} chars/page (image-only or sparse scan)."
+            extractor_used = "Local OCR / Unscored"
+            routing_reason = f"Sparse or image-only PDF ({int(chars_per_page)} chars/page); run Re-evaluate to process with RapidOCR."
             base_score = 0.78 if char_count > 20 else 0.45
 
         breakdown: list[dict[str, str]] = [
@@ -3403,35 +3659,6 @@ def workbench_claim_page(
   <style>{_workbench_css()}{extra_css}</style>
 </head>
 <body>
-  <aside class="app-sidebar" aria-label="Primary navigation">
-    <div>
-      <div class="sb-brand">
-        <span class="sb-mark" aria-hidden="true">✦</span>
-        <div>
-          <div class="sb-title">Starr ClaimLens</div>
-          <div class="sb-sub">Officer workbench</div>
-        </div>
-      </div>
-      <div class="sb-group-label">Work</div>
-      <nav class="sb-nav">
-        <button type="button" class="sb-link active" onclick="window.scrollTo({{top:0,behavior:'smooth'}})">Claims queue</button>
-        <button type="button" class="sb-link" onclick="document.querySelector('[data-bucket=needs_review]')?.click()">Needs review</button>
-        <a class="sb-link" href="/workbench/core/status" target="_blank" rel="noopener">Core system</a>
-      </nav>
-      <div class="sb-group-label">System</div>
-      <nav class="sb-nav">
-        <a class="sb-link" href="/docs">API docs</a>
-        <a class="sb-link" href="/healthz">Health</a>
-      </nav>
-    </div>
-    <div class="sb-foot">
-      <div class="sb-avatar" aria-hidden="true">AD</div>
-      <div class="sb-user">
-        <strong>Officer</strong>
-        <span>Local session</span>
-      </div>
-    </div>
-  </aside>
   <main class="shell shell-wide">
     <header class="fv-topbar">
       <div class="fv-topbar-left">
