@@ -1,0 +1,600 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Any
+
+from copilot.models import BillLine, ClaimFacts, Evidence, FieldValue
+
+CENT = Decimal("0.01")
+
+_KNOWN_LABELS = (
+    "Patient Name",
+    "Patient",
+    "Member Name",
+    "Member",
+    "Policy No",
+    "Policy Number",
+    "Plan Name",
+    "Plan",
+    "DOB",
+    "Date of Birth",
+    "Sum Insured",
+    "Admission Date",
+    "Date of Admission",
+    "DOA",
+    "Discharge Date",
+    "Date of Discharge",
+    "DOD",
+    "Diagnosis",
+    "Procedure",
+    "History",
+    "Hospital",
+    "Bill No",
+    "Bill Number",
+    "Bill Date",
+    "Invoice No",
+    "Collected",
+    "Reported",
+    "Age",
+    "Sex",
+    "Gender",
+    "Room Type",
+    "Room",
+    "GSTIN",
+)
+
+_GLUED_LABEL_RE = re.compile(
+    r"(?<!^)(?<!\s)(" + "|".join(re.escape(l) for l in _KNOWN_LABELS) + r")\s*[:;]",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class Token:
+    text: str
+    bbox: list[float] | None = None
+    cy: float = 0.0
+    cx: float = 0.0
+    confidence: float | None = None
+    row: int = 0
+    line: int = 0
+
+    @property
+    def height(self) -> float:
+        if self.bbox and len(self.bbox) == 4:
+            return max(0.001, float(self.bbox[3]) - float(self.bbox[1]))
+        return 0.02
+
+
+@dataclass
+class PageData:
+    file_id: str
+    filename: str
+    sha256: str
+    page: int
+    text: str
+    tokens: list[Token] = field(default_factory=list)
+    page_type: str = "other"
+
+
+def pages_from_documents(documents: list[dict[str, Any]]) -> list[PageData]:
+    out: list[PageData] = []
+    for doc in documents:
+        fid = str(doc.get("file_id") or doc.get("filename") or "")
+        fname = str(doc.get("filename") or fid)
+        sha = str(doc.get("sha256") or "")
+        provs = doc.get("page_provenance") or []
+        for idx, (page_no, text) in enumerate(doc.get("pages") or []):
+            p_prov = provs[idx] if idx < len(provs) else []
+            tokens: list[Token] = []
+            for item in p_prov:
+                if not isinstance(item, dict):
+                    continue
+                t_text = str(item.get("text") or "").strip()
+                if not t_text:
+                    continue
+                bbox = item.get("bbox")
+                center = item.get("center")
+                if isinstance(center, (list, tuple)) and len(center) == 2:
+                    cx, cy = float(center[0]), float(center[1])
+                elif isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                    cx = (float(bbox[0]) + float(bbox[2])) / 2.0
+                    cy = (float(bbox[1]) + float(bbox[3])) / 2.0
+                else:
+                    cx, cy = 0.0, 0.0
+                conf = item.get("confidence")
+                tokens.append(
+                    Token(
+                        text=t_text,
+                        bbox=[float(x) for x in bbox] if bbox and len(bbox) == 4 else None,
+                        cy=cy,
+                        cx=cx,
+                        confidence=float(conf) if conf is not None else None,
+                        row=int(item.get("row") or 0),
+                        line=int(item.get("line") or 0),
+                    )
+                )
+            p = PageData(
+                file_id=fid,
+                filename=fname,
+                sha256=sha,
+                page=int(page_no),
+                text=str(text or ""),
+                tokens=tokens,
+            )
+            p.page_type = classify_page(p.text)
+            out.append(p)
+    return out
+
+
+def classify_page(text: str) -> str:
+    low = (text or "").casefold()
+    if any(k in low for k in ("policy card", "sum insured", "member:", "dob:", "policy no")):
+        if "particulars" not in low and "discharge summary" not in low:
+            return "policy_card"
+    if any(k in low for k in ("discharge summary", "date of admission", "date of discharge", "final diagnosis")):
+        return "discharge"
+    if any(k in low for k in ("prescription", "rx", "tablet", "capsule", "mg ", "tds", "bd")):
+        if "particulars" not in low and "grand total" not in low:
+            return "prescription"
+    if any(k in low for k in ("lab report", "laboratory", "collected:", "reference range", "hemoglobin", "platelet")):
+        return "lab_report"
+    if any(k in low for k in ("bill no", "invoice", "particulars", "grand total", "total billed", "amount")):
+        return "bill"
+    return "bill"
+
+
+def _normalise_line(line: str) -> str:
+    s = line.replace(";", ":")
+    s = _GLUED_LABEL_RE.sub(r" \1:", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def parse_money(raw: str | Decimal | int | None) -> Decimal | None:
+    if raw is None:
+        return None
+    if isinstance(raw, Decimal):
+        return raw.quantize(CENT, rounding=ROUND_HALF_UP) if raw.is_finite() else None
+    s = str(raw).strip()
+    if not s:
+        return None
+    s = s.replace("₹", "").replace("Rs.", "").replace("Rs", "").replace("INR", "").strip()
+    # Fix OCR comma decimals like "15,000,00" -> "15000.00"
+    m = re.match(r"^(\d[\d,]*),(\d{2})$", s)
+    if m:
+        s = m.group(1).replace(",", "") + "." + m.group(2)
+    else:
+        s = s.replace(",", "")
+    s = s.replace(" ", "")
+    try:
+        val = Decimal(s)
+        if not val.is_finite() or val < 0:
+            return None
+        return val.quantize(CENT, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return None
+
+
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def parse_date(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    m = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", s)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+        except ValueError:
+            return None
+    m = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b", s)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            return date(y, mo, d).isoformat()
+        except ValueError:
+            return None
+    m = re.search(r"\b(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})\b", s)
+    if m:
+        mo = _MONTHS.get(m.group(2).casefold()[:3])
+        if mo:
+            try:
+                return date(int(m.group(3)), mo, int(m.group(1))).isoformat()
+            except ValueError:
+                return None
+    return None
+
+
+def clean_name(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = re.sub(r"\s+", " ", str(raw)).strip(" :;-|,.")
+    s = re.sub(r"\b(age|sex|gender|dob|collected|policy)\b.*$", "", s, flags=re.IGNORECASE).strip()
+    if not s or len(s) < 2:
+        return None
+    return s
+
+
+def _fold_name_key(name: str | None) -> str:
+    if not name:
+        return ""
+    s = name.casefold()
+    s = s.replace("rn", "m").replace("0", "o").replace("1", "l").replace("i", "l")
+    return re.sub(r"[^a-z]", "", s)
+
+
+def clean_diagnosis(raw: str | None) -> tuple[str | None, str | None]:
+    if not raw:
+        return None, None
+    s = re.sub(r"\s+", " ", str(raw)).strip(" :;-|,.")
+    code = None
+    m = re.search(r"\b([A-Z]\d{2}(?:\.\d{1,2})?)\b", s)
+    if m:
+        code = m.group(1)
+        s = re.sub(r"\(?\s*" + re.escape(code) + r"\s*\)?", "", s).strip(" -:;,.()")
+    return (s or None), code
+
+
+def categorise(description: str) -> str:
+    low = description.casefold()
+    if any(k in low for k in ("diet", "attendant", "toiletries", "admission kit", "documentation", "gloves", "telephone", "cosmetic")):
+        return "non_payable"
+    if "icu" in low:
+        return "icu"
+    if any(k in low for k in ("room", "bed", "ward")):
+        return "room"
+    if "nursing" in low:
+        return "nursing"
+    if any(k in low for k in ("surgeon", "surgery", "operation")):
+        return "surgeon"
+    if "anaesth" in low or "anesth" in low:
+        return "anaesthetist"
+    if re.search(r"\bot\b", low) or "operation theatre" in low:
+        return "ot"
+    if any(k in low for k in ("doctor", "consult", "visit", "physician")):
+        return "doctor_visit"
+    if any(k in low for k in ("cataract", "phaco", "iol", "lens")):
+        return "cataract"
+    if any(k in low for k in ("pharmacy", "medicine", "drug", "injection", "tablet")):
+        return "pharmacy"
+    if any(k in low for k in ("implant", "stent", "prosthesis")):
+        return "implant"
+    if any(k in low for k in ("consumable", "syringe", "dressing", "bandage")):
+        return "consumables"
+    if any(k in low for k in ("lab", "diagnostic", "x-ray", "xray", "mri", "ct scan", "blood test", "pathology")):
+        return "diagnostics"
+    return "other"
+
+
+def parse_room(lines: list[BillLine]) -> tuple[str | None, Decimal | None, int | None]:
+    for ln in lines:
+        if ln.category in {"room", "icu"}:
+            m = re.search(r"(\d+)\s*(?:days?|nights?)", ln.description, re.IGNORECASE)
+            days = int(m.group(1)) if m else None
+            rate = (ln.amount / Decimal(days)).quantize(CENT, rounding=ROUND_HALF_UP) if days and days > 0 else ln.amount
+            return ln.category, rate, days
+    return None, None, None
+
+
+def age_on(dob_iso: str | None, ref_iso: str | None) -> int | None:
+    if not dob_iso or not ref_iso:
+        return None
+    try:
+        dob = date.fromisoformat(dob_iso)
+        ref = date.fromisoformat(ref_iso)
+    except ValueError:
+        return None
+    return ref.year - dob.year - ((ref.month, ref.day) < (dob.month, dob.day))
+
+
+def _extract_label_values(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        norm = _normalise_line(raw_line)
+        if not norm:
+            continue
+        for label in _KNOWN_LABELS:
+            m = re.search(r"\b" + re.escape(label) + r"\s*:\s*([^|]+?)(?=\s+[A-Za-z ]{2,20}:|$)", norm, re.IGNORECASE)
+            if m:
+                key = label.casefold().replace(" ", "_")
+                val = m.group(1).strip()
+                if val and key not in out:
+                    out[key] = val
+    return out
+
+
+def parse_bill(page: PageData) -> dict[str, Any]:
+    """Parse bill lines and total from a bill page using text fallback and optional geometry."""
+    lines: list[BillLine] = []
+    stated_total: Decimal | None = None
+    bill_no: str | None = None
+    bill_date: str | None = None
+    hospital: str | None = None
+    flags: list[str] = []
+    quality_signals: list[str] = []
+
+    kv = _extract_label_values(page.text)
+    bill_no = kv.get("bill_no") or kv.get("bill_number") or kv.get("invoice_no")
+    bill_date = parse_date(kv.get("bill_date"))
+    hospital = kv.get("hospital")
+
+    raw_lines = [l.strip() for l in page.text.splitlines() if l.strip()]
+    if not hospital and raw_lines:
+        first = raw_lines[0]
+        if len(first) > 3 and not re.search(r"bill|invoice|particulars|date|patient", first, re.IGNORECASE):
+            hospital = first
+
+    for idx, raw in enumerate(raw_lines, start=1):
+        norm = _normalise_line(raw)
+        low = norm.casefold()
+        if any(k in low for k in ("grand total", "total billed", "net total", "total amount")) or re.match(r"^total\b", low):
+            m_amt = re.findall(r"(?:₹|Rs\.?|INR)?\s*(\d[\d,]*(?:[.,]\d{2})?)", norm)
+            if m_amt:
+                parsed = parse_money(m_amt[-1])
+                if parsed is not None:
+                    stated_total = parsed
+            continue
+        if any(k in low for k in ("particulars", "description", "bill no", "invoice", "patient", "policy", "gstin", "date")):
+            continue
+        m_row = re.match(r"^(.+?)\s+(?:₹|Rs\.?|INR)?\s*(\d[\d,]*(?:[.,]\d{2})?)\s*$", norm)
+        if m_row:
+            desc = m_row.group(1).strip(" -|.")
+            amt = parse_money(m_row.group(2))
+            if desc and amt is not None:
+                conf = None
+                bbox = None
+                if idx - 1 < len(page.tokens):
+                    conf = page.tokens[idx - 1].confidence
+                    bbox = page.tokens[idx - 1].bbox
+                if conf is not None and conf < 0.9:
+                    quality_signals.append(f"low_conf:{desc}:{conf}")
+                lines.append(
+                    BillLine(
+                        description=desc,
+                        amount=amt,
+                        category=categorise(desc),
+                        evidence=Evidence(file_id=page.file_id, page=page.page, excerpt=norm, bbox=bbox, line=idx),
+                        confidence=conf,
+                        review_required=(conf is None or conf < 0.9),
+                    )
+                )
+
+    line_sum = sum((l.amount for l in lines), Decimal("0.00")).quantize(CENT, rounding=ROUND_HALF_UP)
+    if stated_total is not None and lines and abs(stated_total - line_sum) > Decimal("1.00"):
+        flags.append("total_mismatch")
+
+    return {
+        "file_id": page.file_id,
+        "filename": page.filename,
+        "page": page.page,
+        "bill_no": bill_no,
+        "bill_date": bill_date,
+        "hospital": hospital,
+        "lines": lines,
+        "stated_total": stated_total,
+        "line_sum": line_sum,
+        "flags": flags,
+        "quality_signals": quality_signals,
+    }
+
+
+def extract_claim(
+    documents: list[dict[str, Any]],
+    hashes: list[str] | None = None,
+) -> tuple[ClaimFacts, dict[str, Any], list[str]]:
+    pages = pages_from_documents(documents)
+    priority = {"discharge": 0, "bill": 1, "policy_card": 2, "lab_report": 3, "prescription": 4, "other": 5}
+    pages_sorted = sorted(pages, key=lambda p: priority.get(p.page_type, 5))
+
+    patient_name: str | None = None
+    patient_src: Evidence | None = None
+    admission_date: str | None = None
+    admission_src: Evidence | None = None
+    discharge_date: str | None = None
+    discharge_src: Evidence | None = None
+    diagnosis: str | None = None
+    diagnosis_code: str | None = None
+    diagnosis_src: Evidence | None = None
+    plan_name: str | None = None
+    member_dob: str | None = None
+    sum_insured: Decimal | None = None
+    member_name: str | None = None
+    card_policy_number: str | None = None
+    history: str | None = None
+    procedure: str | None = None
+    hospital: str | None = None
+
+    seen_names: list[tuple[str, str]] = []
+    seen_ages: list[tuple[str, int]] = []
+
+    for p in pages_sorted:
+        kv = _extract_label_values(p.text)
+        ev = Evidence(file_id=p.file_id, page=p.page, excerpt=None, bbox=None, line=None)
+        nm = clean_name(kv.get("patient_name") or kv.get("patient") or kv.get("member_name") or kv.get("member"))
+        if nm:
+            seen_names.append((p.filename, nm))
+            if patient_name is None:
+                patient_name, patient_src = nm, ev
+        if kv.get("age"):
+            m_age = re.search(r"(\d{1,3})", kv["age"])
+            if m_age:
+                seen_ages.append((p.filename, int(m_age.group(1))))
+        if admission_date is None:
+            ad = parse_date(kv.get("admission_date") or kv.get("date_of_admission") or kv.get("doa"))
+            if ad:
+                admission_date, admission_src = ad, ev
+        if discharge_date is None:
+            dd = parse_date(kv.get("discharge_date") or kv.get("date_of_discharge") or kv.get("dod"))
+            if dd:
+                discharge_date, discharge_src = dd, ev
+        if diagnosis is None and kv.get("diagnosis"):
+            dx, code = clean_diagnosis(kv.get("diagnosis"))
+            if dx:
+                diagnosis, diagnosis_code, diagnosis_src = dx, code, ev
+        if p.page_type == "policy_card":
+            plan_name = plan_name or kv.get("plan_name") or kv.get("plan")
+            member_dob = member_dob or parse_date(kv.get("dob") or kv.get("date_of_birth"))
+            sum_insured = sum_insured or parse_money(kv.get("sum_insured"))
+            member_name = member_name or nm
+            card_policy_number = card_policy_number or kv.get("policy_no") or kv.get("policy_number")
+        if history is None and kv.get("history"):
+            history = kv.get("history")
+        if procedure is None and kv.get("procedure"):
+            procedure = kv.get("procedure")
+        if hospital is None and kv.get("hospital"):
+            hospital = kv.get("hospital")
+
+    # Parse bills & deduplicate within claim
+    bills: list[dict[str, Any]] = []
+    seen_bill_keys: set[str] = set()
+    dup_bills_within: list[str] = []
+    all_lines: list[BillLine] = []
+    total_checks: list[dict[str, Any]] = []
+    quality_signals: list[str] = []
+    for p in pages:
+        if p.page_type != "bill":
+            continue
+        b = parse_bill(p)
+        key = (
+            re.sub(r"[^a-z0-9]", "", (b.get("bill_no") or "").casefold())
+            if b.get("bill_no")
+            else "|".join(f"{l.description}:{l.amount}" for l in b["lines"])
+        )
+        if key and key in seen_bill_keys:
+            dup_bills_within.append(b.get("bill_no") or p.filename)
+            continue
+        if key:
+            seen_bill_keys.add(key)
+        bills.append(b)
+        if hospital is None and b.get("hospital"):
+            hospital = b["hospital"]
+        all_lines.extend(b["lines"])
+        quality_signals.extend(b["quality_signals"])
+        if b["stated_total"] is not None:
+            mismatch = abs(b["stated_total"] - b["line_sum"]) > Decimal("1.00")
+            total_checks.append(
+                {
+                    "file": p.filename,
+                    "bill_no": b["bill_no"],
+                    "stated_total": str(b["stated_total"]),
+                    "line_sum": str(b["line_sum"]),
+                    "mismatch": mismatch,
+                }
+            )
+
+    total_billed = sum((l.amount for l in all_lines), Decimal("0.00")).quantize(CENT, rounding=ROUND_HALF_UP) if all_lines else None
+    if total_billed is None and bills:
+        stated = [b["stated_total"] for b in bills if b["stated_total"] is not None]
+        if stated:
+            total_billed = sum(stated, Decimal("0.00")).quantize(CENT, rounding=ROUND_HALF_UP)
+
+    cross_findings: list[dict[str, Any]] = []
+    name_keys = {_fold_name_key(n): (f, n) for f, n in seen_names if _fold_name_key(n)}
+    if len(name_keys) > 1:
+        cross_findings.append({"kind": "patient_name", "compared_values": [n for _, n in name_keys.values()]})
+    unique_ages = sorted({a for _, a in seen_ages})
+    if len(unique_ages) > 1 and (max(unique_ages) - min(unique_ages)) > 1:
+        cross_findings.append({"kind": "age", "compared_values": [str(a) for a in unique_ages]})
+
+    accident = bool(history and re.search(r"road\s*traffic\s*accident|rta|accident|trauma|injury", history, re.IGNORECASE))
+    room_type, room_rate, room_days = parse_room(all_lines)
+    member_age = age_on(member_dob, admission_date) or (seen_ages[0][1] if seen_ages else None)
+
+    policy_context = {
+        "plan_name": plan_name,
+        "member_dob": member_dob,
+        "sum_insured": str(sum_insured) if sum_insured is not None else None,
+        "member_name": member_name,
+        "card_policy_number": card_policy_number,
+        "member_age": member_age,
+        "room_type": room_type,
+        "room_rate_per_day": str(room_rate) if room_rate is not None else None,
+        "room_days": room_days,
+        "history": history,
+        "accident": accident,
+        "procedure": procedure,
+        "diagnosis_code": diagnosis_code,
+        "hospital": hospital,
+        "policy_start_date": None,
+    }
+
+    fields = {
+        "patient_name": FieldValue(patient_name, "ocr", 0.9 if patient_name else None, patient_src, review_required=patient_name is None),
+        "admission_date": FieldValue(admission_date, "ocr", 0.9 if admission_date else None, admission_src, review_required=admission_date is None),
+        "discharge_date": FieldValue(discharge_date, "ocr", 0.9 if discharge_date else None, discharge_src, review_required=discharge_date is None),
+        "diagnosis": FieldValue(diagnosis, "ocr", 0.9 if diagnosis else None, diagnosis_src, review_required=diagnosis is None),
+        "total_billed": FieldValue(total_billed, "ocr", 0.9 if total_billed is not None else None, None, review_required=total_billed is None),
+    }
+
+    reasons: list[str] = []
+    if dup_bills_within:
+        reasons.append("DUPLICATE_BILL")
+    if any(tc.get("mismatch") for tc in total_checks):
+        reasons.append("TOTAL_MISMATCH")
+
+    facts = ClaimFacts(
+        fields=fields,
+        lines=all_lines,
+        reason_codes=reasons,
+        file_hashes=list(hashes or []),
+        policy_context=policy_context,
+    )
+
+    details = {
+        "extractor": "structured-ocr/v2",
+        "fields": {
+            k: {
+                "value": str(v.value) if isinstance(v.value, Decimal) else v.value,
+                "provenance": v.provenance,
+                "confidence": v.confidence,
+                "review_required": v.review_required,
+            }
+            for k, v in fields.items()
+        },
+        "lines": [
+            {
+                "description": l.description,
+                "amount": str(l.amount),
+                "category": l.category,
+                "confidence": l.confidence,
+                "evidence": {
+                    "file_id": l.evidence.file_id if l.evidence else None,
+                    "page": l.evidence.page if l.evidence else None,
+                    "bbox": l.evidence.bbox if l.evidence else None,
+                    "line": l.evidence.line if l.evidence else None,
+                },
+            }
+            for l in all_lines
+        ],
+        "observations": [],
+        "policy_context": policy_context,
+        "pages": [
+            {"file_id": p.file_id, "filename": p.filename, "page": p.page, "page_type": p.page_type}
+            for p in pages
+        ],
+        "bills": [
+            {
+                "file_id": b["file_id"],
+                "filename": b["filename"],
+                "page": b["page"],
+                "bill_no": b["bill_no"],
+                "bill_date": b["bill_date"],
+                "hospital": b["hospital"],
+                "stated_total": str(b["stated_total"]) if b["stated_total"] is not None else None,
+                "line_sum": str(b["line_sum"]),
+            }
+            for b in bills
+        ],
+        "duplicate_bills_within_claim": dup_bills_within,
+        "total_checks": total_checks,
+        "quality_signals": quality_signals,
+        "cross_document_findings": cross_findings,
+    }
+    return facts, details, reasons

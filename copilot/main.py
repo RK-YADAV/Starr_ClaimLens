@@ -27,6 +27,7 @@ from copilot.models import FIELD_NAMES
 from copilot.pipeline import extract_document_with_ocr, extract_facts
 from copilot.policy import policy_for_number
 from copilot.rules import adjudicate
+from copilot import narrative, soap
 from copilot.worker import start_worker, stop_worker
 
 
@@ -35,7 +36,9 @@ async def lifespan(_app: FastAPI):
     database.init_db()
     auth.ensure_bootstrap_admin()
     start_worker()
+    soap.start_integration()
     yield
+    soap.stop_integration()
     stop_worker()
 
 
@@ -909,6 +912,13 @@ def workbench_queue(
         db.close()
 
 
+@app.get("/workbench/core/status")
+def workbench_core_status(
+    _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
+) -> dict[str, Any]:
+    return soap.core_status_summary()
+
+
 @app.get("/workbench/claims/{claim_id}")
 def workbench_claim(
     claim_id: str,
@@ -924,12 +934,22 @@ def workbench_claim(
                 f"/workbench/claims/{claim_id}/files/{item['file_id']}"
             )
             item.pop("object_path", None)
+    result = _result_from_row(row)
+    narr = None
+    if result and details:
+        full_n = narrative.build_narrative(claim_id, row["policy_number"], result, details)
+        narr = {
+            "executive": full_n["executive"],
+            "notice": full_n["notice"],
+            "issues": full_n["issues"],
+        }
     return _decimal_json_response({
         "claim_id": claim_id,
         "policy_number": row["policy_number"],
         "status": row["status"],
-        "result": _result_from_row(row),
+        "result": result,
         "details": details,
+        "narrative": narr,
         "audit": database.audit_for(claim_id),
         "soap_simulated": os.getenv("SOAP_MODE", "mock") == "mock",
     })
@@ -974,7 +994,7 @@ def workbench_action(
         and (not prior or prior.get("payable_amount") is None)
     ):
         raise HTTPException(422, "payable_amount_required_for_approval")
-    if action.action == "approve" and os.getenv("SOAP_MODE", "mock").casefold() != "mock":
+    if action.action == "approve" and os.getenv("SOAP_MODE", "mock").casefold() not in {"mock", "http"}:
         raise HTTPException(503, "external_soap_adapter_not_configured")
     payload: dict[str, Any] = {
         "reason": action.reason,
@@ -1568,9 +1588,420 @@ def workbench_home() -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Starr Claims Copilot</title>
-  <style>{_workbench_css()}</style>
+  <style>{_workbench_css()}
+/* --- Split-Screen Sign-In Overlay (Section 10) --- */
+#login-panel.login-split {{
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: #f4f7f9;
+  overflow: hidden;
+}}
+#login-panel.login-split.hidden {{ display: none; }}
+.login-brand {{
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 2.5rem 3.25rem;
+  color: #fff;
+  background:
+    radial-gradient(circle at 75% 15%, rgba(90, 209, 224, 0.35), transparent 42%),
+    radial-gradient(circle at 20% 85%, rgba(42, 181, 200, 0.25), transparent 45%),
+    linear-gradient(155deg, #007c92 0%, #0d6b80 55%, #074756 100%);
+  overflow: hidden;
+}}
+.login-brand::before {{
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(255,255,255,0.06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,0.06) 1px, transparent 1px);
+  background-size: 36px 36px;
+  pointer-events: none;
+}}
+.login-brand-logo {{
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  font-weight: 700;
+  font-size: 1.05rem;
+  letter-spacing: -.01em;
+}}
+.login-brand-mark {{
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  background: rgba(255,255,255,0.18);
+  border: 1px solid rgba(255,255,255,0.28);
+  font-size: 1rem;
+}}
+.login-hero {{
+  position: relative;
+  z-index: 1;
+  max-width: 520px;
+}}
+.login-hero h1 {{
+  margin: 0 0 .9rem;
+  font-size: clamp(2rem, 3.2vw, 2.85rem);
+  line-height: 1.1;
+  letter-spacing: -.03em;
+  color: #fff;
+}}
+.login-hero h1 .accent {{ color: #5ad1e0; }}
+.login-hero p {{
+  margin: 0 0 1.75rem;
+  color: rgba(255,255,255,0.88);
+  font-size: .98rem;
+  line-height: 1.55;
+}}
+.login-tiles {{
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: .85rem;
+}}
+.login-tile {{
+  padding: .9rem 1rem;
+  border-radius: 10px;
+  background: rgba(255,255,255,0.1);
+  border: 1px solid rgba(255,255,255,0.18);
+  backdrop-filter: blur(6px);
+}}
+.login-tile strong {{
+  display: block;
+  font-size: .85rem;
+  margin-bottom: .25rem;
+  color: #fff;
+}}
+.login-tile span {{
+  display: block;
+  font-size: .76rem;
+  line-height: 1.35;
+  color: rgba(255,255,255,0.82);
+}}
+.login-brand-foot {{
+  position: relative;
+  z-index: 1;
+  font-size: .75rem;
+  color: rgba(255,255,255,0.72);
+}}
+.login-card-wrap {{
+  display: grid;
+  place-items: center;
+  padding: 2rem;
+  background: #f4f7f9;
+}}
+.login-card {{
+  width: 100%;
+  max-width: 390px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 14px;
+  padding: 2.25rem 2rem 1.75rem;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+}}
+.login-card h2 {{
+  margin: 0 0 .35rem;
+  font-size: 1.45rem;
+  color: #0f172a;
+}}
+.login-card .login-sub {{
+  margin: 0 0 1.4rem;
+  color: #64748b;
+  font-size: .88rem;
+}}
+.login-card .auth-grid {{
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: .95rem;
+}}
+.login-card .auth-grid input {{
+  width: 100%;
+  box-sizing: border-box;
+  padding: .7rem .85rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: .92rem;
+}}
+.login-card .auth-grid input:focus {{
+  outline: none;
+  border-color: #0d6b80;
+  background: #fff;
+  box-shadow: 0 0 0 3px rgba(13, 107, 128, 0.14);
+}}
+.login-card .btn {{
+  width: 100%;
+  padding: .75rem 1rem;
+  border-radius: 8px;
+  background: #0d6b80;
+  color: #fff;
+  font-weight: 600;
+  font-size: .95rem;
+  border: 0;
+  cursor: pointer;
+}}
+.login-card .btn:hover {{ background: #007c92; }}
+.login-card-foot {{
+  margin-top: 1.25rem;
+  padding-top: .9rem;
+  border-top: 1px solid #f1f5f9;
+  display: flex;
+  justify-content: space-between;
+  font-size: .72rem;
+  color: #64748b;
+}}
+.login-dot {{
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  margin-right: .35rem;
+}}
+@media (max-width: 900px) {{
+  #login-panel.login-split {{ grid-template-columns: 1fr; }}
+  .login-brand {{ display: none; }}
+}}
+/* --- Post-Login Workbench Redesign (Section 11) --- */
+body {{
+  background: #f1f5f7;
+}}
+.shell.shell-wide {{
+  max-width: none;
+  width: 100%;
+  margin: 0;
+  padding: 1.25rem 1.5rem 2rem 244px;
+  min-height: 100vh;
+  box-sizing: border-box;
+}}
+#workbench-split, .split-layout {{
+  width: 100%;
+  max-width: none;
+  grid-template-columns: minmax(0, 1.35fr) minmax(380px, 0.95fr);
+  gap: 1.15rem;
+}}
+.overview, .topbar, .banner {{
+  width: 100%;
+  max-width: none;
+  box-sizing: border-box;
+}}
+.app-sidebar {{
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: 224px;
+  background: linear-gradient(180deg, #063d4a 0%, #095264 55%, #0d6b80 100%);
+  color: #e2f1f4;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 1.25rem 0.9rem;
+  z-index: 40;
+  box-shadow: 2px 0 12px rgba(6, 61, 74, 0.14);
+}}
+.sb-brand {{
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.25rem 0.5rem 1.25rem;
+  border-bottom: 1px solid rgba(255,255,255,0.1);
+  margin-bottom: 1rem;
+}}
+.sb-mark {{
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  background: rgba(90, 209, 224, 0.2);
+  color: #5ad1e0;
+  font-size: 0.95rem;
+  font-weight: 700;
+}}
+.sb-title {{
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: #fff;
+  line-height: 1.15;
+}}
+.sb-sub {{
+  font-size: 0.68rem;
+  color: rgba(226, 241, 244, 0.72);
+}}
+.sb-group-label {{
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(226, 241, 244, 0.5);
+  padding: 0.7rem 0.6rem 0.35rem;
+}}
+.sb-nav {{
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}}
+.sb-link {{
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 8px;
+  color: rgba(226, 241, 244, 0.85);
+  text-decoration: none;
+  font-size: 0.84rem;
+  font-weight: 500;
+  border: 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+}}
+.sb-link:hover {{
+  background: rgba(255,255,255,0.09);
+  color: #fff;
+}}
+.sb-link.active {{
+  background: rgba(90, 209, 224, 0.18);
+  color: #fff;
+  font-weight: 600;
+}}
+.sb-foot {{
+  padding: 0.8rem 0.5rem 0.2rem;
+  border-top: 1px solid rgba(255,255,255,0.1);
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}}
+.sb-avatar {{
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: rgba(90, 209, 224, 0.25);
+  color: #fff;
+  font-size: 0.72rem;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex: none;
+}}
+.sb-user {{
+  min-width: 0;
+  flex: 1;
+}}
+.sb-user strong {{
+  display: block;
+  font-size: 0.8rem;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}}
+.sb-user span {{
+  font-size: 0.68rem;
+  color: rgba(226, 241, 244, 0.7);
+}}
+.topbar {{
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 0 0 1rem;
+  margin-bottom: 0;
+}}
+.overview {{
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin-bottom: 1.15rem;
+}}
+.metric-card {{
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 11px;
+  padding: 1rem 1.1rem;
+  text-align: left;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}}
+.metric-card.active {{
+  border-color: #0d6b80;
+  box-shadow: 0 0 0 2px rgba(13, 107, 128, 0.14);
+}}
+.metric-value {{
+  font-size: 1.65rem;
+  color: #0f172a;
+}}
+#queue-panel.panel, .detail-panel.panel {{
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}}
+.btn-new, .btn:not(.secondary):not(.link-btn) {{
+  background: #0d6b80;
+  color: #fff;
+  border-color: #0d6b80;
+}}
+.btn-new:hover, .btn:not(.secondary):not(.link-btn):hover {{
+  background: #007c92;
+}}
+@media (max-width: 820px) {{
+  .app-sidebar {{
+    position: static;
+    width: auto;
+    flex-direction: row;
+    align-items: center;
+    padding: 0.65rem 1rem;
+  }}
+  .sb-group-label, .sb-foot {{ display: none; }}
+  .sb-brand {{ border: 0; margin: 0; padding: 0; }}
+  .sb-nav {{ flex-direction: row; }}
+  .shell.shell-wide {{ padding: 1rem; }}
+  .overview {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+}}
+</style>
 </head>
 <body>
+  <aside class="app-sidebar" aria-label="Primary navigation">
+    <div>
+      <div class="sb-brand">
+        <span class="sb-mark" aria-hidden="true">✦</span>
+        <div>
+          <div class="sb-title">Starr ClaimLens</div>
+          <div class="sb-sub">Officer workbench</div>
+        </div>
+      </div>
+      <div class="sb-group-label">Work</div>
+      <nav class="sb-nav">
+        <button type="button" class="sb-link active" onclick="window.scrollTo({{top:0,behavior:'smooth'}})">Claims queue</button>
+        <button type="button" class="sb-link" onclick="document.querySelector('[data-bucket=needs_review]')?.click()">Needs review</button>
+        <a class="sb-link" href="/workbench/core/status" target="_blank" rel="noopener">Core system</a>
+      </nav>
+      <div class="sb-group-label">System</div>
+      <nav class="sb-nav">
+        <a class="sb-link" href="/docs">API docs</a>
+        <a class="sb-link" href="/healthz">Health</a>
+      </nav>
+    </div>
+    <div class="sb-foot">
+      <div class="sb-avatar" aria-hidden="true">AD</div>
+      <div class="sb-user">
+        <strong>Officer</strong>
+        <span>Local session</span>
+      </div>
+    </div>
+  </aside>
   <main class="shell shell-wide">
     <div class="topbar">
       <div>
@@ -1620,15 +2051,40 @@ def workbench_home() -> str:
       </button>
     </section>
 
-    <section class="panel hidden" id="login-panel" aria-labelledby="login-title">
-      <h2 id="login-title">Sign in to open the queue</h2>
-      <p class="muted" style="margin-top:-.35rem;margin-bottom:1rem">Use the local bootstrap admin or an officer account created for this workstation.</p>
-      <form class="auth-grid" id="login-form">
-        <label>Username<input name="username" autocomplete="username" required></label>
-        <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
-        <button class="btn" type="submit">Continue</button>
-        <p class="error" id="login-error" aria-live="polite"></p>
-      </form>
+    <section class="panel login-split hidden" id="login-panel" aria-labelledby="login-title">
+      <div class="login-brand">
+        <div class="login-brand-logo">
+          <span class="login-brand-mark" aria-hidden="true">✦</span>
+          <span>Starr ClaimLens</span>
+        </div>
+        <div class="login-hero">
+          <h1>Claims settled with <span class="accent">evidence,</span> not guesswork.</h1>
+          <p>Every payable amount traces back to a line on the bill and a clause in the policy, and the officer makes the final call.</p>
+          <div class="login-tiles">
+            <div class="login-tile"><strong>On-server OCR</strong><span>Scans and phone photos are read on this machine.</span></div>
+            <div class="login-tile"><strong>Cited decisions</strong><span>Every deduction quotes its policy clause.</span></div>
+            <div class="login-tile"><strong>Fraud signals</strong><span>Duplicate bills, mismatched names and impossible dates are flagged.</span></div>
+            <div class="login-tile"><strong>Full audit trail</strong><span>Every action and core-system handoff is recorded.</span></div>
+          </div>
+        </div>
+        <div class="login-brand-foot">Officer-assist tool · recommendations require human approval</div>
+      </div>
+      <div class="login-card-wrap">
+        <div class="login-card">
+          <h2 id="login-title">Welcome back</h2>
+          <p class="login-sub">Sign in to open your claims queue.</p>
+          <form class="auth-grid" id="login-form">
+            <label>Username<input name="username" autocomplete="username" placeholder="Username" required></label>
+            <label>Password<input name="password" type="password" autocomplete="current-password" placeholder="Password" required></label>
+            <button class="btn" type="submit">Sign in</button>
+            <p class="error" id="login-error" aria-live="polite"></p>
+          </form>
+          <div class="login-card-foot">
+            <span><span class="login-dot"></span>Secure session · CSRF protected</span>
+            <span>Local workstation</span>
+          </div>
+        </div>
+      </div>
     </section>
 
     <div class="split-layout hidden" id="workbench-split">
@@ -2947,6 +3403,35 @@ def workbench_claim_page(
   <style>{_workbench_css()}{extra_css}</style>
 </head>
 <body>
+  <aside class="app-sidebar" aria-label="Primary navigation">
+    <div>
+      <div class="sb-brand">
+        <span class="sb-mark" aria-hidden="true">✦</span>
+        <div>
+          <div class="sb-title">Starr ClaimLens</div>
+          <div class="sb-sub">Officer workbench</div>
+        </div>
+      </div>
+      <div class="sb-group-label">Work</div>
+      <nav class="sb-nav">
+        <button type="button" class="sb-link active" onclick="window.scrollTo({{top:0,behavior:'smooth'}})">Claims queue</button>
+        <button type="button" class="sb-link" onclick="document.querySelector('[data-bucket=needs_review]')?.click()">Needs review</button>
+        <a class="sb-link" href="/workbench/core/status" target="_blank" rel="noopener">Core system</a>
+      </nav>
+      <div class="sb-group-label">System</div>
+      <nav class="sb-nav">
+        <a class="sb-link" href="/docs">API docs</a>
+        <a class="sb-link" href="/healthz">Health</a>
+      </nav>
+    </div>
+    <div class="sb-foot">
+      <div class="sb-avatar" aria-hidden="true">AD</div>
+      <div class="sb-user">
+        <strong>Officer</strong>
+        <span>Local session</span>
+      </div>
+    </div>
+  </aside>
   <main class="shell shell-wide">
     <header class="fv-topbar">
       <div class="fv-topbar-left">

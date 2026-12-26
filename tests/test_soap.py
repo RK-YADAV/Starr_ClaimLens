@@ -39,7 +39,7 @@ def test_submit_accepts_and_reuses_idempotent_key(soap_db):
 
 def test_submit_rejects_non_mock_mode(soap_db, monkeypatch):
     monkeypatch.setenv("SOAP_MODE", "external")
-    with pytest.raises(RuntimeError, match="SOAP_EXTERNAL_ADAPTER_NOT_IMPLEMENTED"):
+    with pytest.raises(RuntimeError, match="SOAP_MODE_UNSUPPORTED"):
         soap.submit("CLM-SOAP-2", "approve", "50.00")
 
 

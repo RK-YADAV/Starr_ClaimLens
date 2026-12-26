@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Starr ClaimLens — Model Selection, Cost Analysis &amp; Architecture Roadmap (v2)</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --text: #0f172a;
+    --muted: #475569;
+    --border: #e2e8f0;
+    --accent: #1d4ed8;
+    --accent-soft: #eff6ff;
+    --winner-bg: #f0fdf4;
+    --winner-text: #166534;
+    --warn-bg: #fefce8;
+    --warn-text: #854d0e;
+    --phase-bg: #f1f5f9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.55;
+  }
+  header {
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+    color: #ffffff;
+    padding: 36px 24px;
+    border-bottom: 4px solid #3b82f6;
+  }
+  .container { max-width: 1060px; margin: 0 auto; padding: 24px; }
+  header .container { padding: 0; }
+  h1 { margin: 0 0 8px 0; font-size: 27px; font-weight: 700; letter-spacing: -0.02em; }
+  .subtitle { margin: 0; color: #cbd5e1; font-size: 14px; }
+  .meta-bar { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; font-size: 12.5px; color: #e2e8f0; }
+  .meta-pill { background: rgba(255,255,255,0.12); padding: 4px 12px; border-radius: 999px; }
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 22px 24px;
+    margin-bottom: 20px;
+    box-shadow: 0 1px 2px rgba(15,23,42,0.04);
+  }
+  h2 {
+    margin: 0 0 14px 0;
+    font-size: 18px;
+    color: #1e3a8a;
+    border-left: 4px solid var(--accent);
+    padding-left: 10px;
+  }
+  h3 { margin: 16px 0 8px 0; font-size: 15px; color: var(--text); }
+  p { margin: 0 0 10px 0; }
+  ul, ol { margin: 8px 0 12px 0; padding-left: 20px; }
+  li { margin-bottom: 6px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin: 14px 0 6px 0; }
+  .kpi { background: var(--accent-soft); border: 1px solid #bfdbfe; border-radius: 8px; padding: 12px 14px; }
+  .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .kpi-value { font-size: 20px; font-weight: 700; color: #1e3a8a; margin-top: 2px; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0 8px 0; font-size: 13.5px; }
+  th, td { padding: 10px 12px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { background: #1e293b; color: #ffffff; font-weight: 600; font-size: 12.5px; }
+  tr:nth-child(even) td { background: #f8fafc; }
+  tr.winner td { background: var(--winner-bg); font-weight: 500; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .badge-green { background: #dcfce7; color: var(--winner-text); }
+  .badge-blue { background: #dbeafe; color: #1e40af; }
+  .badge-amber { background: #fef9c3; color: var(--warn-text); }
+  code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12.5px; }
+  .callout { background: var(--winner-bg); border: 1px solid #bbf7d0; border-left: 4px solid #16a34a; border-radius: 6px; padding: 12px 14px; margin: 12px 0; font-size: 14px; }
+  .callout-amber { background: var(--warn-bg); border: 1px solid #fde047; border-left: 4px solid #ca8a04; border-radius: 6px; padding: 12px 14px; margin: 12px 0; font-size: 13.5px; }
+  .roadmap-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; margin-top: 12px; }
+  .phase-card { background: var(--phase-bg); border: 1px solid var(--border); border-top: 4px solid var(--accent); border-radius: 8px; padding: 14px 16px; }
+  .phase-card h3 { margin: 0 0 8px 0; font-size: 14.5px; color: #1e3a8a; }
+  .phase-card ul { padding-left: 18px; margin: 0; font-size: 13px; }
+  .phase-card li { margin-bottom: 6px; }
+  footer { text-align: center; font-size: 12px; color: var(--muted); padding: 10px 0 28px 0; }
+</style>
+</head>
+<body>
+<div style="padding:12px 20px;background:#fef3c7;color:#78350f;font-weight:600">
+  Superseded historical report: do not use its model or deployment recommendations.
+  See docs/MODEL_SELECTION.md and docs/PROPOSAL_ARCHITECTURE.md for the approved
+  gpt-4.1-mini and text-embedding-3-small configuration.
+</div>
+<header>
+  <div class="container">
+    <h1>Starr ClaimLens — Model Selection, Cost Analysis &amp; Roadmap (v2)</h1>
+    <p class="subtitle">Updated with Azure OpenAI token pricing, 50-page batching analysis, static policy RAG, and phased architecture improvements</p>
+    <div class="meta-bar">
+      <span class="meta-pill">Event: India AI Open · Round 2</span>
+      <span class="meta-pill">Date: 25 Dec 2026</span>
+      <span class="meta-pill">Deployable Now: gpt-5.4-nano + gpt-5.4-mini</span>
+      <span class="meta-pill">Catalog Target: gpt-6-luna (Quota Pending)</span>
+    </div>
+  </div>
+</header>
+
+<div class="container">
+
+  <section>
+    <h2>1. Executive Summary</h2>
+    <div class="callout">
+      <strong>Deployable Today:</strong> Use <strong><code>gpt-5.4-nano</code></strong> (<code>$0.20 / $1.25</code> per 1M tokens) for high-volume extraction, page classification, and bilingual EN/HI notices, escalating only low-confidence pages and ambiguous policy clauses to <strong><code>gpt-5.4-mini</code></strong> (<code>$0.75 / $4.50</code> Global; <code>$0.90 / $5.40</code> Data Zone). Keep <code>gpt-6-luna</code> on the roadmap once project quota is enabled in <code>rshnkrydv-4979</code>.
+    </div>
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">50-Page Claim (nano)</div>
+        <div class="kpi-value">~$0.02</div>
+        <div class="kpi-sub">~₹1.70/claim · ~$800/mo for 40k claims</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">50-Page Claim (mini DZ)</div>
+        <div class="kpi-value">~$0.09</div>
+        <div class="kpi-sub">~₹7.65/claim · ~$3,600/mo for 40k claims</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Context Window</div>
+        <div class="kpi-value">400k</div>
+        <div class="kpi-sub">50 pages take ~25k–80k input tokens</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Cached Input Savings</div>
+        <div class="kpi-value">90% off</div>
+        <div class="kpi-sub">$0.02/1M (nano) · $0.08/1M (mini)</div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. Availability &amp; Model Leaderboard Snapshot</h2>
+    <div class="callout-amber">
+      <strong>Why <code>gpt-6-luna</code> wasn't visible:</strong> Your Foundry project catalog was filtered to <em>Available in my project</em>. Switch to <em>All models</em> and request quota/capacity for <code>gpt-6-luna</code> in South India if needed; meanwhile, <code>gpt-5.4-nano</code> and <code>gpt-5.4-mini</code> are ready to deploy now.
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Model</th>
+          <th>Availability</th>
+          <th>Quality (↑)</th>
+          <th>Safety (↓)</th>
+          <th>Throughput (tok/s)</th>
+          <th>Benchmark Cost</th>
+          <th>Role / Assessment</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>gpt-6-luna</strong></td>
+          <td><span class="badge badge-amber">Quota Pending</span></td>
+          <td><strong>0.79</strong></td>
+          <td><strong>0.50%</strong></td>
+          <td><strong>198</strong></td>
+          <td><strong>$3.68</strong></td>
+          <td>Future primary target once enabled</td>
+        </tr>
+        <tr class="winner">
+          <td><strong>gpt-5.4-nano</strong></td>
+          <td><span class="badge badge-green">In Project</span></td>
+          <td>0.64</td>
+          <td>0.61%</td>
+          <td><strong>177</strong></td>
+          <td><strong>$9.29</strong></td>
+          <td>Primary workhorse (extraction &amp; EN/HI notices)</td>
+        </tr>
+        <tr class="winner">
+          <td><strong>gpt-5.4-mini</strong></td>
+          <td><span class="badge badge-green">In Project</span></td>
+          <td><strong>0.67</strong></td>
+          <td><strong>0.00%</strong></td>
+          <td>142</td>
+          <td>$46.85</td>
+          <td>Escalation (hard pages &amp; policy clauses; Data Zone)</td>
+        </tr>
+        <tr>
+          <td>DeepSeek-V4.1-Flash</td>
+          <td>Catalog</td>
+          <td>0.82</td>
+          <td>1.50%</td>
+          <td>83</td>
+          <td>$8.54</td>
+          <td>Text-only in Compare view</td>
+        </tr>
+        <tr>
+          <td>gpt-4.1</td>
+          <td>In Project (Legacy)</td>
+          <td>0.64</td>
+          <td>9.83%</td>
+          <td>95</td>
+          <td>$85.94</td>
+          <td>Too expensive &amp; older May 2024 cutoff</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>3. Token Pricing, 50-Page Context &amp; Batching Strategy</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Model / Deployment</th>
+          <th>Input / 1M</th>
+          <th>Cached Input / 1M</th>
+          <th>Output / 1M</th>
+          <th>Est. 50-Page Claim (70k in / 5k out)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="winner">
+          <td><strong>gpt-5.4-nano (Global)</strong></td>
+          <td><strong>$0.20</strong></td>
+          <td><strong>$0.02</strong></td>
+          <td><strong>$1.25</strong></td>
+          <td><strong>~$0.020 (~₹1.70)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>gpt-5.4-mini (Global)</strong></td>
+          <td>$0.75</td>
+          <td>$0.08</td>
+          <td>$4.50</td>
+          <td>~$0.075 (~₹6.40)</td>
+        </tr>
+        <tr>
+          <td><strong>gpt-5.4-mini (Data Zone)</strong></td>
+          <td>$0.90</td>
+          <td>$0.09</td>
+          <td>$5.40</td>
+          <td>~$0.090 (~₹7.65)</td>
+        </tr>
+      </tbody>
+    </table>
+    <ul>
+      <li><strong>Context fit:</strong> Digital text pages take ~500–800 tokens/page (25k–40k for 50 pages); scanned/photo pages take ~1,000–1,600 tokens/page (50k–80k for 50 pages). Both models handle <strong>400k context</strong> easily.</li>
+      <li><strong>Micro-batching vs. Batch API:</strong> Avoid Azure's 24-hour Batch API for live claims. Instead, keep clean digital PDFs on free <code>PyMuPDF</code> and send <strong>only scanned/low-confidence pages in parallel 1–5 page micro-batches</strong> inside <code>worker.py</code>. This avoids "lost in the middle" omissions, makes page retries cheap, and preserves page-level provenance.</li>
+      <li><strong>Static Policy Optimization:</strong> Never pass full policy PDFs per claim. Pre-compile numeric rules into versioned JSON/YAML for <code>copilot/rules.py</code> (Python <code>Decimal</code>), index clause chunks locally (TF-IDF + optional local embeddings), retrieve only top 3–5 clauses (~1.5k–3k tokens), and leverage <strong>prompt caching</strong> (90% off input).</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>4. Multi-Agent Model Assignment</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Agent</th>
+          <th>Assigned Engine / Model</th>
+          <th>Core Responsibility</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>ClaimAssessorAgent</strong></td>
+          <td><code>PyMuPDF</code> + <strong><code>gpt-5.4-nano</code></strong> (+ <code>5.4-mini</code> escalation)</td>
+          <td>Clean PDFs stay on <code>PyMuPDF</code>. Scanned bills, photos, handwriting, tables, and page classification run in 1–5 page micro-batches on <code>gpt-5.4-nano</code>.</td>
+        </tr>
+        <tr>
+          <td><strong>PolicyCheckerAgent</strong></td>
+          <td>Local RAG + <strong><code>gpt-5.4-mini</code></strong> + <code>copilot/rules.py</code></td>
+          <td>100% of math runs in deterministic Python (<code>Decimal</code>). LLM interprets only ambiguous EN/HI policy clauses with mandatory page/section citations.</td>
+        </tr>
+        <tr>
+          <td><strong>RiskAnalystAgent</strong></td>
+          <td>Deterministic Python (+ optional <strong><code>gpt-5.4-mini</code></strong>)</td>
+          <td>Deterministic checks for <code>total_mismatch</code>, <code>impossible_dates</code>, <code>duplicate_bill</code>, and <code>name_age_mismatch</code>. Optional vision tampering check.</td>
+        </tr>
+        <tr>
+          <td><strong>CommunicationAgent</strong></td>
+          <td><strong><code>gpt-5.4-nano</code></strong></td>
+          <td>Drafts bilingual (EN + HI) settlement/query notices strictly from computed <code>decision</code>, <code>payable_amount</code>, and <code>reason_codes</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>5. Future Plan for Architecture Improvement</h2>
+    <div class="roadmap-grid">
+      <div class="phase-card">
+        <h3>Phase 1: Immediate (Days 1–7)</h3>
+        <ul>
+          <li>Wire tiered <code>PyMuPDF</code> → <code>gpt-5.4-nano</code> micro-batches (1–5 pages) with strict Pydantic JSON schemas.</li>
+          <li>Finalize <code>/api/eval/claims</code> hook, durable retries, and idempotent SOAP adapter.</li>
+          <li>Run 20-claim gold set baseline: field F1, payable-amount error, latency, and ₹/claim cost.</li>
+        </ul>
+      </div>
+      <div class="phase-card">
+        <h3>Phase 2: Pilot (Weeks 2–4)</h3>
+        <ul>
+          <li>Upgrade TF-IDF to <strong>local hybrid RAG</strong> (dense embeddings + BM25/RRF + optional Azure India reranker).</li>
+          <li>Enable <strong>prompt caching</strong> (90% input savings) and confidence-based escalation to <code>gpt-5.4-mini</code>.</li>
+          <li>Request <code>gpt-6-luna</code> South India quota and benchmark against <code>5.4-nano/mini</code>.</li>
+          <li>Log officer overrides as structured regression test pairs.</li>
+        </ul>
+      </div>
+      <div class="phase-card">
+        <h3>Phase 3: Intelligence (Months 2–3)</h3>
+        <ul>
+          <li>Benchmark <code>mistral-document-ai-2512</code> on dense multi-page hospital bills to cut false <code>total_mismatch</code> flags.</li>
+          <li>Add <strong>pHash + fuzzy cross-claim fraud graph</strong> for recycled/tampered bills.</li>
+          <li>Add OpenCV deskew/denoise pipeline tuned for handwritten Hindi (Devanagari).</li>
+          <li>Launch citation-locked, claim-grounded officer chat.</li>
+        </ul>
+      </div>
+      <div class="phase-card">
+        <h3>Phase 4: Scale (Months 4–6)</h3>
+        <ul>
+          <li>Enforce India-only landing zone (private endpoints, CMEK, RBAC, zero-retention logs / on-prem Ollama fallback).</li>
+          <li>Migrate SQLite → <strong>PostgreSQL (pgvector) + Redis/Celery</strong> or Azure Service Bus for 40k+ claims/mo.</li>
+          <li>Set up nightly CI drift monitoring &amp; circuit-breaker model routing.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+</div>
+
+<footer>
+  Starr ClaimLens Architecture &amp; Roadmap Reference (v2) · Generated from Microsoft Foundry &amp; Azure OpenAI Pricing
+</footer>
+
+</body>
+</html>

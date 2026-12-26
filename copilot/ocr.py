@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import os
 import re
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -188,6 +191,180 @@ def _needs_tier2(
     except (AttributeError, TypeError, ValueError):
         return False
     return False
+
+
+_local_ocr_lock = threading.Lock()
+_local_ocr_engine: Any = None
+_local_ocr_engine_name: str | None = None
+
+
+def _get_local_ocr_engine() -> tuple[str | None, Any]:
+    """Lazily initialise the lock-guarded local OCR engine (default: rapidocr)."""
+    engine_name = os.getenv("OCR_LOCAL_ENGINE", "rapidocr").strip().casefold()
+    if engine_name in {"off", "none", "disabled", ""}:
+        return None, None
+    global _local_ocr_engine, _local_ocr_engine_name
+    with _local_ocr_lock:
+        if _local_ocr_engine is not None and _local_ocr_engine_name == engine_name:
+            return engine_name, _local_ocr_engine
+        if engine_name == "rapidocr":
+            try:
+                from rapidocr import RapidOCR  # type: ignore[import-not-found]
+            except ImportError:
+                try:
+                    from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+                except ImportError:
+                    return None, None
+            _local_ocr_engine = RapidOCR()
+            _local_ocr_engine_name = engine_name
+            return engine_name, _local_ocr_engine
+    return None, None
+
+
+def _quad_to_bbox_and_angle(quad: Any) -> tuple[list[float], list[float], float, float]:
+    """Return (bbox [x0,y0,x1,y1], center [cx,cy], angle_rad, length) from a 4-point quad."""
+    pts = [(float(p[0]), float(p[1])) for p in quad]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    bbox = [min(xs), min(ys), max(xs), max(ys)]
+    cx = sum(xs) / len(xs)
+    cy = sum(ys) / len(ys)
+    dx = pts[1][0] - pts[0][0]
+    dy = pts[1][1] - pts[0][1]
+    length = math.hypot(dx, dy)
+    angle = math.atan2(dy, dx) if length > 0 else 0.0
+    return bbox, [cx, cy], angle, length
+
+
+def _deskew_and_group_rows(tokens: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compute skew from median angle of long quads, deskew centres, and assign row indices."""
+    if not tokens:
+        return []
+    angles = sorted(t["_angle"] for t in tokens if t["_len"] > 20)
+    skew = angles[len(angles) // 2] if angles else 0.0
+    cos_a = math.cos(-skew)
+    sin_a = math.sin(-skew)
+    for t in tokens:
+        cx, cy = t["center"]
+        rx = cx * cos_a - cy * sin_a
+        ry = cx * sin_a + cy * cos_a
+        t["center"] = [round(rx, 4), round(ry, 4)]
+        t.pop("_angle", None)
+        t.pop("_len", None)
+    heights = sorted(
+        max(1e-4, t["bbox"][3] - t["bbox"][1]) for t in tokens if t.get("bbox")
+    )
+    med_h = heights[len(heights) // 2] if heights else 0.02
+    row_tol = max(0.005, med_h * 0.6)
+    tokens.sort(key=lambda t: (t["center"][1], t["center"][0]))
+    row_idx = 0
+    row_y: float | None = None
+    for idx, t in enumerate(tokens, start=1):
+        cy = t["center"][1]
+        if row_y is None:
+            row_y = cy
+            row_idx = 1
+        elif abs(cy - row_y) > row_tol:
+            row_idx += 1
+            row_y = cy
+        t["row"] = row_idx
+        t["line"] = idx
+    return tokens
+
+
+def _is_weak_page(
+    lines: list[dict[str, Any]],
+    quality_config: dict[str, Any] | None = None,
+) -> bool:
+    """Weak-page rule: no lines, <3 lines, mean conf < min_conf+0.15, or >25% lines <0.6."""
+    if not lines or len(lines) < 3:
+        return True
+    cfg = quality_config or load_quality_config()
+    min_conf = float(cfg.get("minimum_ocr_confidence", 0.65))
+    confs = [float(l["confidence"]) for l in lines if l.get("confidence") is not None]
+    if not confs:
+        return True
+    mean_conf = sum(confs) / len(confs)
+    if mean_conf < min_conf + 0.15:
+        return True
+    below = sum(1 for c in confs if c < 0.6)
+    if below / len(confs) > 0.25:
+        return True
+    return False
+
+
+def _run_local_ocr_on_bytes(
+    image_bytes: bytes,
+    page_width: float = 1.0,
+    page_height: float = 1.0,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    engine_name, engine = _get_local_ocr_engine()
+    if engine is None:
+        return None, []
+    try:
+        raw = engine(image_bytes)
+    except Exception:
+        return engine_name, []
+    # Support both rapidocr>=3 (object with .boxes/.txts/.scores) and tuple return
+    items: list[tuple[Any, str, float]] = []
+    if hasattr(raw, "boxes") and hasattr(raw, "txts") and hasattr(raw, "scores"):
+        boxes = raw.boxes or []
+        txts = raw.txts or []
+        scores = raw.scores or []
+        for b, t, s in zip(boxes, txts, scores):
+            items.append((b, str(t).strip(), float(s)))
+    elif isinstance(raw, tuple) and raw and isinstance(raw[0], list):
+        for entry in raw[0]:
+            if len(entry) >= 3:
+                items.append((entry[0], str(entry[1]).strip(), float(entry[2])))
+    elif isinstance(raw, list):
+        for entry in raw:
+            if len(entry) >= 3:
+                items.append((entry[0], str(entry[1]).strip(), float(entry[2])))
+    w = max(1.0, page_width)
+    h = max(1.0, page_height)
+    tokens: list[dict[str, Any]] = []
+    for quad, text, conf in items:
+        if not text:
+            continue
+        bbox, center, angle, length = _quad_to_bbox_and_angle(quad)
+        norm_bbox = [
+            round(bbox[0] / w, 4),
+            round(bbox[1] / h, 4),
+            round(bbox[2] / w, 4),
+            round(bbox[3] / h, 4),
+        ]
+        norm_center = [center[0] / w, center[1] / h]
+        tokens.append(
+            {
+                "text": text,
+                "confidence": round(max(0.0, min(1.0, conf)), 4),
+                "bbox": norm_bbox,
+                "center": norm_center,
+                "_angle": angle,
+                "_len": length,
+            }
+        )
+    grouped = _deskew_and_group_rows(tokens)
+    return engine_name, grouped
+
+
+def _render_pdf_with_pypdfium2(path: Path, dpi: int = 200) -> list[tuple[int, bytes, int, int]]:
+    import pypdfium2 as pdfium  # type: ignore[import-not-found]
+
+    doc = pdfium.PdfDocument(str(path))
+    rendered: list[tuple[int, bytes, int, int]] = []
+    scale = dpi / 72.0
+    for idx in range(len(doc)):
+        page = doc[idx]
+        bitmap = page.render(scale=scale)
+        pil_img = bitmap.to_pil()
+        import io
+
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG")
+        rendered.append((idx + 1, buf.getvalue(), pil_img.width, pil_img.height))
+    return rendered
 
 
 def _ocr_pdf(

@@ -131,8 +131,50 @@ def init_db() -> None:
                     ON claims(status, created_at);
                 CREATE INDEX IF NOT EXISTS stored_files_sha256
                     ON stored_files(sha256);
+                CREATE TABLE IF NOT EXISTS bill_fingerprints (
+                    claim_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    bill_no TEXT,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (claim_id, fingerprint)
+                );
+                CREATE INDEX IF NOT EXISTS bill_fingerprints_fp
+                    ON bill_fingerprints(fingerprint);
+                CREATE TABLE IF NOT EXISTS core_policies (
+                    policy_number TEXT PRIMARY KEY,
+                    lookup_status TEXT NOT NULL,
+                    plan_name TEXT,
+                    member_name TEXT,
+                    member_dob TEXT,
+                    sum_insured TEXT,
+                    start_date TEXT,
+                    end_date TEXT,
+                    policy_status TEXT,
+                    simulated INTEGER NOT NULL DEFAULT 0,
+                    correlation_id TEXT,
+                    fetched_at TEXT NOT NULL
+                );
                 """
             )
+            # Additive migrations for soap_submissions outbox/reconciliation columns
+            existing_cols = {
+                row[1]
+                for row in db.execute("PRAGMA table_info(soap_submissions)").fetchall()
+            }
+            for col_name, col_type in (
+                ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("next_attempt_at", "TEXT"),
+                ("last_error", "TEXT"),
+                ("core_reference", "TEXT"),
+                ("core_status", "TEXT"),
+                ("core_payable", "TEXT"),
+                ("reconciled_at", "TEXT"),
+                ("discrepancy", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    db.execute(
+                        f"ALTER TABLE soap_submissions ADD COLUMN {col_name} {col_type}"
+                    )
             # Resume interrupted work after a process restart.
             db.execute(
                 """UPDATE claims SET status = 'queued', updated_at = ?

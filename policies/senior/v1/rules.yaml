@@ -1,0 +1,61 @@
+schema_version: 2
+plan: senior
+version: v1
+plan_names:
+  - "Starr Senior Care"
+  - "Senior Care"
+  - "Senior"
+coverage_clause: "1.1"
+room_rent:
+  normal_limit_per_day: "5000"
+  icu_limit_per_day: "10000"
+  linked_charge_groups:
+    - room
+    - icu
+    - nursing
+    - doctor_visit
+    - surgeon
+    - anaesthetist
+    - ot
+  room_clause: "4.1"
+  proportion_clause: "4.2"
+claim_sub_limits:
+  cataract:
+    amount_per_eye: "30000"
+    double_for_bilateral: true
+    clause: "4.3"
+copay:
+  percent: "20"
+  min_age: null
+  clause: "4.4"
+waiting_periods:
+  initial_30_days:
+    days: 30
+    applies_to_all_illness: true
+    excludes_accidents: true
+    clause: "3.1"
+  specific_24_months:
+    months: 24
+    diagnoses:
+      - cataract
+      - inguinal hernia
+      - knee replacement
+      - hysterectomy
+      - kidney stone
+      - renal calculi
+    clause: "3.2"
+accident_keywords:
+  - "road traffic accident"
+  - "rta"
+  - "accident"
+non_payable_items:
+  clause: "5.1"
+  keywords:
+    - "admission kit"
+    - "toiletries"
+    - "attendant"
+    - "documentation"
+    - "gloves"
+    - "diet charges for attendant"
+    - "telephone"
+    - "cosmetic"
