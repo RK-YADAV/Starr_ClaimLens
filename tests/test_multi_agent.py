@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from copilot.agents import ClaimLensOrchestrator, ClaimWorkflowState, PolicyRetriever
 from copilot.agents.orchestrator import detect_scripts
-from copilot.agents.policy_rag import PolicyChunk, chunk_text
+from copilot.agents.policy_rag import (
+    PolicyChunk,
+    PolicyRetriever,
+    chunk_policy_pages,
+    chunk_text,
+)
 from copilot.llm_handoff import DisabledLLMClient
 
 
@@ -36,6 +41,81 @@ def test_chunk_text_creates_overlapping_chunks():
     assert len(chunks) > 1
     assert chunks[0].document == "family.pdf"
     assert chunks[0].chunk_index == 0
+
+
+def test_policy_pdf_chunks_preserve_section_page_and_token_budget():
+    text = " ".join(["coverage"] * 500)
+    chunks = chunk_policy_pages(
+        "family.pdf",
+        [(2, f"Section 1.2 Room rent\n{text}")],
+        max_tokens=600,
+        min_tokens=300,
+    )
+    assert len(chunks) > 1
+    assert all(chunk.section_id == "Section 1.2 Room rent" for chunk in chunks)
+    assert all(chunk.page_number == 2 for chunk in chunks)
+    assert all(chunk.raw_text == chunk.text for chunk in chunks)
+    from copilot.agents.policy_rag import _estimated_tokens
+
+    assert all(_estimated_tokens(chunk.text) <= 600 for chunk in chunks)
+
+
+def test_policy_pdf_is_extracted_and_chunked_locally(tmp_path):
+    import pymupdf as fitz
+
+    path = tmp_path / "policy.pdf"
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_textbox(
+        (50, 50, 550, 750),
+        "Section 3.1 Room Rent\n" + " ".join(["room allowance applies"] * 100),
+    )
+    document.save(path)
+    document.close()
+
+    from copilot.agents.policy_rag import chunk_policy_pdf
+
+    chunks = chunk_policy_pdf(path)
+    assert chunks
+    assert all(chunk.document == "policy.pdf" for chunk in chunks)
+    assert all(chunk.section_id == "Section 3.1 Room Rent" for chunk in chunks)
+    assert all(chunk.page_number == 1 for chunk in chunks)
+
+
+def test_policy_retriever_hybrid_embedding_can_find_semantic_match():
+    class FakeEmbeddingClient:
+        def embed(self, texts):
+            return [
+                [1.0, 0.0]
+                if "question" in text or "Room allowance" in text
+                else [0.0, 1.0]
+                for text in texts
+            ]
+
+    retriever = PolicyRetriever(
+        [
+            PolicyChunk(
+                "policy.pdf",
+                0,
+                "Room allowance",
+                section_id="3.1",
+                page_number=5,
+            ),
+            PolicyChunk(
+                "policy.pdf",
+                1,
+                "Waiting period",
+                section_id="4.2",
+                page_number=8,
+            ),
+        ],
+        embedding_client=FakeEmbeddingClient(),
+    )
+
+    hits = retriever.search("question about permitted lodging", top_k=1)
+    assert hits[0]["section_id"] == "3.1"
+    assert hits[0]["page_number"] == 5
+    assert hits[0]["raw_text"] == "Room allowance"
 
 
 def test_multi_agent_orchestrator_end_to_end():

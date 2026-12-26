@@ -5,16 +5,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     DATA_DIR=/data \
     DATA_REGION=IN \
-    SOAP_MODE=mock \
-    LLM_MODE=disabled
+    SOAP_MODE=mock
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        tesseract-ocr \
-        tesseract-ocr-eng \
-        tesseract-ocr-hin \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 10001 copilot \
+RUN groupadd --system --gid 10001 copilot \
     && useradd --system --uid 10001 --gid copilot --home-dir /home/copilot copilot \
     && mkdir -p /data \
     && chown copilot:copilot /data
@@ -23,7 +16,7 @@ WORKDIR /app
 
 COPY pyproject.toml ./
 COPY copilot ./copilot
-RUN pip install --no-cache-dir ".[ocr]" \
+RUN pip install --no-cache-dir . \
     && pip check
 
 COPY scripts ./scripts

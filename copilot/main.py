@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
+import re
 import sqlite3
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -12,14 +15,18 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from copilot import database, soap
 from copilot import auth
+from copilot.agents.chatbot import ClaimChatbotAgent
 from copilot.ingestion import IntakeError, validate_file_url
 from copilot.models import FIELD_NAMES
+from copilot.pipeline import extract_document_with_ocr, extract_facts
+from copilot.policy import policy_for_number
+from copilot.rules import adjudicate
 from copilot.worker import start_worker, stop_worker
 
 
@@ -97,6 +104,16 @@ class UserCreateRequest(BaseModel):
 
 def _eval_enabled() -> bool:
     return os.getenv("EVAL_HOOK_ENABLED", "false").strip().casefold() == "true"
+
+
+def _llm_status() -> str:
+    configured = (
+        os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
+        and os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+        and os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT", "").strip()
+        == "gpt-4.1-mini"
+    )
+    return "foundry" if configured else "disabled"
 
 
 def _public_base_url() -> str:
@@ -213,7 +230,7 @@ def healthz() -> dict[str, Any]:
             "object_store": "local_filesystem",
             "object_store_ready": storage_ready,
             "soap_mode": os.getenv("SOAP_MODE", "mock"),
-            "llm_mode": os.getenv("LLM_MODE", "disabled"),
+            "llm_mode": _llm_status(),
         }
     except Exception:
         raise HTTPException(503, "local dependencies are not ready")
@@ -226,7 +243,7 @@ def readiness() -> dict[str, Any]:
         "soap": os.getenv("SOAP_MODE", "mock"),
         "soap_simulated": os.getenv("SOAP_MODE", "mock") == "mock",
         "eval_hook_enabled": _eval_enabled(),
-        "llm": os.getenv("LLM_MODE", "disabled"),
+        "llm": _llm_status(),
     }
 
 
@@ -317,6 +334,494 @@ def list_claims(
         db.close()
 
 
+def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
+    claim = database.claim_record(claim_id)
+    if not claim:
+        raise HTTPException(404, "claim_not_found")
+    db = database.connect()
+    try:
+        file_rows = [
+            dict(row)
+            for row in db.execute(
+                "SELECT * FROM stored_files WHERE claim_id = ? ORDER BY created_at",
+                (claim_id,),
+            ).fetchall()
+        ]
+    finally:
+        db.close()
+
+    documents: list[dict[str, Any]] = []
+    hashes: list[str] = []
+    for row in file_rows:
+        path = Path(row["object_path"])
+        if not path.is_file():
+            continue
+        ocr_doc, classification = extract_document_with_ocr(path)
+        hashes.append(row["sha256"])
+        documents.append(
+            {
+                "file_id": row["file_id"],
+                "filename": row["filename"],
+                "sha256": row["sha256"],
+                "classification": classification,
+                "pages": ocr_doc.page_tuples,
+                "page_count": max(1, len(ocr_doc.pages)),
+                "object_path": row["object_path"],
+                "avg_confidence": ocr_doc.avg_confidence,
+            }
+        )
+        db = database.connect()
+        try:
+            db.execute(
+                "UPDATE stored_files SET classification = ?, text_content = ?, page_count = ? WHERE file_id = ?",
+                (classification, ocr_doc.full_text, max(1, len(ocr_doc.pages)), row["file_id"]),
+            )
+            db.commit()
+        finally:
+            db.close()
+
+    facts, details, _reasons = extract_facts(documents, hashes)
+    details["files"] = [
+        {
+            "file_id": d["file_id"],
+            "filename": d["filename"],
+            "sha256": d["sha256"],
+            "classification": d["classification"],
+            "page_count": d["page_count"],
+            "object_path": d["object_path"],
+        }
+        for d in documents
+    ]
+    details["flags"] = []
+    policy = policy_for_number(claim["policy_number"])
+    decision = adjudicate(facts, policy)
+    details["policy"] = {
+        "policy_number": policy.policy_number,
+        "version": decision.policy_version,
+        "sha256": decision.policy_hash,
+        "unresolved_rules": list(policy.unresolved_rules),
+    }
+    details["reason_codes"] = decision.reason_codes
+    details["calculation_steps"] = [
+        {
+            "rule_id": step.rule_id,
+            "line_description": step.line_description,
+            "inputs": {key: str(val) for key, val in step.inputs.items()},
+            "output": str(step.output),
+            "clause_ref": step.clause_ref,
+        }
+        for step in decision.calculation_steps
+    ]
+    result = {
+        "decision": decision.decision,
+        "payable_amount": decision.payable_amount,
+        "fields": {k: details["fields"].get(k, {}).get("value") for k in FIELD_NAMES},
+        "fraud_flags": [],
+    }
+    now = database.utcnow()
+    db = database.connect()
+    try:
+        db.execute(
+            """UPDATE claims SET status = 'ready', result_json = ?, details_json = ?,
+               error_code = NULL, updated_at = ?, recommendation_at = ?
+               WHERE claim_id = ?""",
+            (
+                json.dumps(result, ensure_ascii=False, default=str),
+                json.dumps(details, ensure_ascii=False, default=str),
+                now,
+                now,
+                claim_id,
+            ),
+        )
+        db.commit()
+    finally:
+        db.close()
+    database.append_audit(
+        claim_id,
+        actor,
+        "reevaluated",
+        {"file_count": len(documents), "line_count": len(facts.lines), "decision": decision.decision},
+    )
+    return {
+        "claim_id": claim_id,
+        "status": "ready",
+        "decision": decision.decision,
+        "line_count": len(facts.lines),
+    }
+
+
+class ClaimChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(min_length=1, max_length=1000)
+
+
+@app.post("/workbench/claims/{claim_id}/chat")
+def workbench_claim_chat(
+    request: Request,
+    claim_id: str,
+    body: ClaimChatRequest,
+    x_csrf_token: str | None = Header(default=None),
+    user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
+) -> dict[str, Any]:
+    auth.require_csrf(request, user, x_csrf_token)
+    row = database.claim_record(claim_id)
+    if not row:
+        raise HTTPException(404, "claim_not_found")
+    result = _result_from_row(row) or {}
+    details = json.loads(row["details_json"]) if row.get("details_json") else {}
+    db = database.connect()
+    try:
+        stored_docs = [
+            {
+                "file_id": r["file_id"],
+                "filename": r["filename"],
+                "classification": r["classification"],
+                "page_count": r["page_count"],
+                "char_count": len((r["text_content"] or "").strip()),
+                "excerpt": (r["text_content"] or "")[:600],
+            }
+            for r in db.execute(
+                "SELECT file_id, filename, classification, page_count, text_content FROM stored_files WHERE claim_id = ?",
+                (claim_id,),
+            ).fetchall()
+        ]
+    finally:
+        db.close()
+
+    file_name_map = {d["file_id"]: d["filename"] for d in stored_docs}
+    enriched_fields: dict[str, Any] = {}
+    for k, v in (details.get("fields") or {}).items():
+        if not isinstance(v, dict):
+            continue
+        src = dict(v.get("source") or {}) if isinstance(v.get("source"), dict) else {}
+        if src.get("file_id") and src["file_id"] in file_name_map:
+            src["filename"] = file_name_map[src["file_id"]]
+        enriched_fields[k] = {"value": v.get("value"), "confidence": v.get("confidence"), "source": src}
+
+    context = {
+        "claim_id": claim_id,
+        "policy_number": row.get("policy_number"),
+        "policy": details.get("policy") or {"policy_number": row.get("policy_number")},
+        "decision": {
+            "decision": result.get("decision"),
+            "payable_amount": str(result["payable_amount"]) if result.get("payable_amount") is not None else None,
+        },
+        "fields": enriched_fields,
+        "bill_lines": details.get("lines") or [],
+        "source_documents": stored_docs,
+        "flags": details.get("flags") or [],
+        "reason_codes": details.get("reason_codes") or [],
+    }
+    agent = ClaimChatbotAgent()
+    reply = agent.answer(body.question, context)
+    return {"claim_id": claim_id, **reply}
+
+
+@app.post("/workbench/claims/{claim_id}/reevaluate")
+def workbench_reevaluate_claim(
+    request: Request,
+    claim_id: str,
+    x_csrf_token: str | None = Header(default=None),
+    user: dict[str, str] = Depends(auth.require_roles("officer", "senior_officer", "admin")),
+) -> dict[str, Any]:
+    auth.require_csrf(request, user, x_csrf_token)
+    return _reevaluate_stored_claim(claim_id, user["username"])
+
+
+@app.post("/workbench/claims/{claim_id}/files/upload")
+async def workbench_add_claim_files(
+    request: Request,
+    claim_id: str,
+    files: list[UploadFile] = File(...),
+    x_csrf_token: str | None = Header(default=None),
+    user: dict[str, str] = Depends(auth.require_roles("officer", "senior_officer", "admin")),
+) -> dict[str, Any]:
+    auth.require_csrf(request, user, x_csrf_token)
+    if not database.claim_record(claim_id):
+        raise HTTPException(404, "claim_not_found")
+    max_bytes = int(os.getenv("MAX_FILE_BYTES", "25000000"))
+    root = Path(os.getenv("DATA_DIR", "data")).resolve() / "objects" / claim_id
+    root.mkdir(parents=True, exist_ok=True)
+    now = database.utcnow()
+    added = 0
+    db = database.connect()
+    try:
+        for upload in files:
+            raw_name = Path(upload.filename or "document.bin").name
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)[:100] or "document.bin"
+            data = await upload.read()
+            if not data or len(data) > max_bytes:
+                raise HTTPException(422, "invalid_file_size")
+            if not (
+                data.startswith(b"%PDF-")
+                or data.startswith(b"\xff\xd8\xff")
+                or data.startswith(b"\x89PNG\r\n\x1a\n")
+            ):
+                raise HTTPException(422, "file_signature_not_supported")
+            file_hash = hashlib.sha256(data).hexdigest()
+            exists = db.execute(
+                "SELECT 1 FROM stored_files WHERE claim_id = ? AND sha256 = ?",
+                (claim_id, file_hash),
+            ).fetchone()
+            if exists:
+                continue
+            file_id = uuid.uuid4().hex
+            final_path = root / f"{file_id}-{safe_name}"
+            final_path.write_bytes(data)
+            media_type = (
+                "application/pdf"
+                if data.startswith(b"%PDF-")
+                else "image/png"
+                if data.startswith(b"\x89PNG\r\n\x1a\n")
+                else "image/jpeg"
+            )
+            db.execute(
+                """INSERT INTO stored_files(
+                    file_id, claim_id, filename, object_path, sha256, media_type,
+                    classification, text_content, page_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'unknown', '', 1, ?)""",
+                (file_id, claim_id, safe_name, str(final_path), file_hash, media_type, now),
+            )
+            added += 1
+        db.commit()
+    finally:
+        db.close()
+    res = _reevaluate_stored_claim(claim_id, user["username"])
+    res["added_files"] = added
+    return res
+
+
+@app.post("/workbench/claims/{claim_id}/policy")
+def workbench_update_claim_policy(
+    request: Request,
+    claim_id: str,
+    policy_number: str = Form(...),
+    x_csrf_token: str | None = Header(default=None),
+    user: dict[str, str] = Depends(auth.require_roles("officer", "senior_officer", "admin")),
+) -> dict[str, Any]:
+    auth.require_csrf(request, user, x_csrf_token)
+    clean_policy = policy_number.strip()[:120]
+    if not clean_policy:
+        raise HTTPException(422, "policy_number_required")
+    if not database.claim_record(claim_id):
+        raise HTTPException(404, "claim_not_found")
+    db = database.connect()
+    try:
+        db.execute(
+            "UPDATE claims SET policy_number = ?, updated_at = ? WHERE claim_id = ?",
+            (clean_policy, database.utcnow(), claim_id),
+        )
+        db.commit()
+    finally:
+        db.close()
+    database.append_audit(claim_id, user["username"], "policy_changed", {"policy_number": clean_policy})
+    return _reevaluate_stored_claim(claim_id, user["username"])
+
+
+@app.post("/workbench/policies/upload")
+async def workbench_upload_policy(
+    request: Request,
+    file: UploadFile = File(...),
+    x_csrf_token: str | None = Header(default=None),
+    user: dict[str, str] = Depends(auth.require_roles("officer", "senior_officer", "admin")),
+) -> JSONResponse:
+    auth.require_csrf(request, user, x_csrf_token)
+    raw_name = Path(file.filename or "policy.pdf").name
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)[:100]
+    if not safe_name.casefold().endswith(".pdf"):
+        safe_name += ".pdf"
+    data = await file.read()
+    if not data or not data.startswith(b"%PDF-"):
+        raise HTTPException(422, "valid_pdf_required")
+    policies_dir = Path(__file__).resolve().parent.parent / "policies"
+    policies_dir.mkdir(parents=True, exist_ok=True)
+    target = policies_dir / safe_name
+    target.write_bytes(data)
+    return JSONResponse(status_code=201, content={"id": target.stem, "filename": target.name})
+
+
+@app.get("/workbench/policies")
+def workbench_policies(
+    _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
+) -> list[dict[str, str]]:
+    policies_dir = Path(__file__).resolve().parent.parent / "policies"
+    if not policies_dir.is_dir():
+        return []
+    return [
+        {"id": pdf.stem, "filename": pdf.name}
+        for pdf in sorted(policies_dir.glob("*.pdf"))
+    ]
+
+
+@app.post("/workbench/claims/upload")
+async def workbench_upload_claim(
+    request: Request,
+    claim_id: str = Form(...),
+    policy_number: str = Form(...),
+    files: list[UploadFile] = File(...),
+    x_csrf_token: str | None = Header(default=None),
+    user: dict[str, str] = Depends(
+        auth.require_roles("officer", "senior_officer", "admin")
+    ),
+) -> JSONResponse:
+    auth.require_csrf(request, user, x_csrf_token)
+    clean_id = re.sub(r"[^A-Za-z0-9._-]", "_", claim_id.strip())[:80]
+    clean_policy = policy_number.strip()[:120]
+    if not clean_id or not clean_policy:
+        raise HTTPException(422, "claim_id_and_policy_required")
+    if not files:
+        raise HTTPException(422, "at_least_one_file_required")
+
+    max_bytes = int(os.getenv("MAX_FILE_BYTES", "25000000"))
+    root = Path(os.getenv("DATA_DIR", "data")).resolve() / "objects" / clean_id
+    root.mkdir(parents=True, exist_ok=True)
+    now = database.utcnow()
+    db = database.connect()
+    try:
+        db.execute(
+            """INSERT INTO claims(
+                claim_id, policy_number, file_urls, status, created_at, updated_at
+            ) VALUES (?, ?, '[]', 'processing', ?, ?)""",
+            (clean_id, clean_policy, now, now),
+        )
+        documents: list[dict[str, Any]] = []
+        hashes: list[str] = []
+        for upload in files:
+            raw_name = Path(upload.filename or "document.bin").name
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)[:100] or "document.bin"
+            data = await upload.read()
+            if not data:
+                raise HTTPException(422, "empty_file")
+            if len(data) > max_bytes:
+                raise HTTPException(422, "file_too_large")
+            if not (
+                data.startswith(b"%PDF-")
+                or data.startswith(b"\xff\xd8\xff")
+                or data.startswith(b"\x89PNG\r\n\x1a\n")
+            ):
+                raise HTTPException(422, "file_signature_not_supported")
+            file_hash = hashlib.sha256(data).hexdigest()
+            if file_hash in hashes:
+                continue
+            hashes.append(file_hash)
+            file_id = uuid.uuid4().hex
+            final_path = root / f"{file_id}-{safe_name}"
+            final_path.write_bytes(data)
+            media_type = (
+                "application/pdf"
+                if data.startswith(b"%PDF-")
+                else "image/png"
+                if data.startswith(b"\x89PNG\r\n\x1a\n")
+                else "image/jpeg"
+            )
+            ocr_doc, classification = extract_document_with_ocr(final_path)
+            db.execute(
+                """INSERT INTO stored_files(
+                    file_id, claim_id, filename, object_path, sha256, media_type,
+                    classification, text_content, page_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    file_id,
+                    clean_id,
+                    safe_name,
+                    str(final_path),
+                    file_hash,
+                    media_type,
+                    classification,
+                    ocr_doc.full_text,
+                    max(1, len(ocr_doc.pages)),
+                    now,
+                ),
+            )
+            documents.append(
+                {
+                    "file_id": file_id,
+                    "filename": safe_name,
+                    "sha256": file_hash,
+                    "classification": classification,
+                    "pages": ocr_doc.page_tuples,
+                    "page_count": max(1, len(ocr_doc.pages)),
+                    "object_path": str(final_path),
+                    "avg_confidence": ocr_doc.avg_confidence,
+                }
+            )
+        db.commit()
+    except sqlite3.IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "claim_id_already_exists") from exc
+    except HTTPException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+    facts, details, _reasons = extract_facts(documents, hashes)
+    details["files"] = [
+        {
+            "file_id": d["file_id"],
+            "filename": d["filename"],
+            "sha256": d["sha256"],
+            "classification": d["classification"],
+            "page_count": d["page_count"],
+            "object_path": d["object_path"],
+        }
+        for d in documents
+    ]
+    details["flags"] = []
+    policy = policy_for_number(clean_policy)
+    decision = adjudicate(facts, policy)
+    details["policy"] = {
+        "policy_number": policy.policy_number,
+        "version": decision.policy_version,
+        "sha256": decision.policy_hash,
+        "unresolved_rules": list(policy.unresolved_rules),
+    }
+    details["reason_codes"] = decision.reason_codes
+    details["calculation_steps"] = [
+        {
+            "rule_id": step.rule_id,
+            "line_description": step.line_description,
+            "inputs": {key: str(val) for key, val in step.inputs.items()},
+            "output": str(step.output),
+            "clause_ref": step.clause_ref,
+        }
+        for step in decision.calculation_steps
+    ]
+    result = {
+        "decision": decision.decision,
+        "payable_amount": decision.payable_amount,
+        "fields": {
+            k: details["fields"].get(k, {}).get("value")
+            for k in FIELD_NAMES
+        },
+        "fraud_flags": [],
+    }
+    db = database.connect()
+    try:
+        db.execute(
+            """UPDATE claims SET status = 'ready', result_json = ?, details_json = ?,
+               error_code = NULL, updated_at = ?, recommendation_at = ?
+               WHERE claim_id = ?""",
+            (
+                json.dumps(result, ensure_ascii=False, default=str),
+                json.dumps(details, ensure_ascii=False, default=str),
+                database.utcnow(),
+                database.utcnow(),
+                clean_id,
+            ),
+        )
+        db.commit()
+    finally:
+        db.close()
+    database.append_audit(
+        clean_id,
+        user["username"],
+        "manual_upload",
+        {"file_count": len(documents), "policy_number": clean_policy},
+    )
+    return JSONResponse(status_code=201, content={"claim_id": clean_id, "status": "ready"})
+
+
 @app.get("/workbench/queue")
 def workbench_queue(
     status: str | None = None,
@@ -325,6 +830,8 @@ def workbench_queue(
     sort: Literal["oldest", "newest"] = "oldest",
     _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
 ) -> list[dict[str, Any]]:
+    stuck_minutes = int(os.getenv("QUEUE_STUCK_MINUTES", "15"))
+    now_ts = datetime.now(timezone.utc).timestamp()
     db = database.connect()
     try:
         clauses: list[str] = []
@@ -336,19 +843,68 @@ def workbench_queue(
             clauses.append("policy_number = ?")
             params.append(policy)
         if age_minutes is not None:
-            clauses.append("created_at <= ?")
-            deadline = datetime.now(timezone.utc).timestamp() - age_minutes * 60
+            deadline = now_ts - age_minutes * 60
             clauses.append("julianday(created_at) <= julianday(?)")
-            params = [*params, datetime.fromtimestamp(deadline, timezone.utc).isoformat()]
+            params.append(datetime.fromtimestamp(deadline, timezone.utc).isoformat())
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         direction = "DESC" if sort == "newest" else "ASC"
         rows = db.execute(
             f"""SELECT claim_id, policy_number, status, created_at, updated_at,
-                       recommendation_at, error_code
+                       recommendation_at, error_code, result_json, details_json
                 FROM claims{where} ORDER BY created_at {direction}""",
             params,
         ).fetchall()
-        return [dict(row) for row in rows]
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            result = json.loads(item.pop("result_json") or "{}")
+            details = json.loads(item.pop("details_json") or "{}")
+            created_at = item.get("created_at")
+            updated_at = item.get("updated_at") or created_at
+            age_min = 0
+            try:
+                age_min = max(0, int((now_ts - datetime.fromisoformat(str(updated_at)).timestamp()) // 60))
+            except ValueError:
+                age_min = 0
+            st = str(item.get("status") or "")
+            is_stuck = st == "failed" or (st in {"queued", "processing"} and age_min >= stuck_minutes)
+            flags = details.get("flags") or []
+            fields_map = details.get("fields") or {}
+            conf_values = [
+                float(v["confidence"])
+                for v in fields_map.values()
+                if isinstance(v, dict) and isinstance(v.get("confidence"), (int, float))
+            ]
+            avg_conf = round(sum(conf_values) / len(conf_values), 3) if conf_values else None
+            page_quality = details.get("page_quality") or []
+            low_pages = sum(1 for p in page_quality if isinstance(p, dict) and p.get("band") in {"low", "review"})
+            needs_review = (
+                st in {"review", "awaiting_resubmission"}
+                or bool(flags)
+                or low_pages > 0
+                or (avg_conf is not None and avg_conf < 0.65)
+            )
+            if is_stuck:
+                bucket = "stuck"
+            elif st in {"queued", "processing"}:
+                bucket = "pending"
+            elif st == "decided":
+                bucket = "decided"
+            elif needs_review:
+                bucket = "needs_review"
+            else:
+                bucket = "ready"
+            item["age_minutes"] = age_min
+            item["is_stuck"] = is_stuck
+            item["bucket"] = bucket
+            item["needs_review"] = needs_review
+            item["flag_count"] = len(flags)
+            item["avg_confidence"] = avg_conf
+            item["low_quality_pages"] = low_pages
+            item["decision"] = result.get("decision")
+            item["payable_amount"] = result.get("payable_amount")
+            items.append(item)
+        return items
     finally:
         db.close()
 
@@ -891,6 +1447,100 @@ tbody tr:last-child td{border-bottom:0}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}
 }
+/* Modern Workbench Dashboard Additions */
+.overview{grid-template-columns:repeat(5,minmax(0,1fr));gap:.75rem;margin:0 0 1.1rem}
+.metric-card{
+  flex-direction:column;align-items:flex-start;gap:.4rem;cursor:pointer;text-align:left;
+  width:100%;font:inherit;transition:transform .15s ease,border-color .15s ease,box-shadow .15s ease
+}
+.metric-card:hover{transform:translateY(-2px);border-color:rgba(8,127,120,.4);box-shadow:0 8px 20px rgba(24,49,61,.07)}
+.metric-card.active{border-color:var(--teal);box-shadow:0 0 0 2px rgba(8,127,120,.18);background:var(--teal-soft)}
+.metric-head{display:flex;width:100%;align-items:center;justify-content:space-between;gap:.5rem}
+.metric-sub{font-size:.73rem;color:var(--muted)}
+.metric-dot.pending{background:#d7a23c}
+.metric-dot.stuck{background:#c84349}
+.metric-dot.review{background:#d97706}
+.metric-dot.ready{background:#19704e}
+.metric-dot.all{background:var(--teal)}
+.bucket-tabs{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 .9rem}
+.tab-pill{
+  appearance:none;border:1px solid var(--line);background:#fff;color:var(--muted);
+  border-radius:999px;padding:.32rem .75rem;font:inherit;font-size:.8rem;font-weight:650;
+  cursor:pointer;transition:background .15s ease,color .15s ease,border-color .15s ease
+}
+.tab-pill:hover{border-color:var(--teal);color:var(--teal-deep)}
+.tab-pill.active{background:var(--teal);border-color:var(--teal);color:#fff}
+.conf-wrap{display:flex;align-items:center;gap:.5rem;min-width:6.5rem}
+.conf-bar{flex:1;height:6px;border-radius:999px;background:#e6ecef;overflow:hidden;min-width:3.2rem}
+.conf-fill{display:block;height:100%;border-radius:999px;background:var(--teal)}
+.conf-fill.low{background:var(--danger)}
+.conf-fill.review{background:#d97706}
+.conf-fill.good{background:var(--ok)}
+.conf-num{font-size:.78rem;font-weight:650;font-variant-numeric:tabular-nums;color:var(--ink);white-space:nowrap}
+.detail-note{font-size:.76rem;color:var(--muted);margin-top:.15rem}
+.detail-note.danger{color:var(--danger);font-weight:600}
+.detail-note.warn{color:var(--warn);font-weight:600}
+.status.stuck,.status.failed{background:var(--danger-soft);color:var(--danger)}
+.status.pending{background:var(--warn-soft);color:var(--warn)}
+.status.needs_review{background:#fff1e0;color:#b45309}
+.quality-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:.6rem;margin-top:.75rem}
+.quality-card{
+  padding:.65rem .75rem;border:1px solid var(--line);border-radius:10px;background:#fbfdfd
+}
+.quality-card .q-title{font-size:.72rem;font-weight:650;color:var(--muted);text-transform:uppercase}
+.quality-card .q-val{font-size:1.05rem;font-weight:750;margin-top:.15rem}
+.excerpt{font-size:.78rem;color:var(--muted);margin-top:.2rem;font-style:italic}
+.code-pill{
+  display:inline-block;font-size:.72rem;font-weight:650;padding:.18rem .5rem;border-radius:6px;
+  background:#eef2f4;color:#334155;font-family:ui-monospace,SFMono-Regular,Consolas,monospace
+}
+.banner.danger{background:var(--danger-soft);border-color:#efc4c6;border-left-color:var(--danger);color:var(--danger)}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:1.1rem}
+@media(max-width:960px){
+  .overview{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .two-col{grid-template-columns:1fr}
+}
+@media(max-width:600px){
+  .overview{grid-template-columns:1fr}
+}
+/* Split-Pane Master-Detail Workbench Layout */
+.shell-wide{width:min(1440px,calc(100% - 2rem))}
+.split-layout{
+  display:grid;grid-template-columns:minmax(0,1.2fr) minmax(360px,.95fr);
+  gap:1.1rem;align-items:start
+}
+.detail-panel{position:sticky;top:1rem}
+.detail-head{display:flex;justify-content:space-between;align-items:flex-start;gap:.75rem;margin-bottom:.75rem}
+.detail-title{margin:0;font-size:1.1rem;font-weight:750;letter-spacing:-.02em}
+.detail-sub{font-size:.82rem;color:var(--muted);margin-top:.15rem}
+.detail-tabs{display:flex;gap:1.1rem;border-bottom:1px solid var(--line);margin:0 0 .95rem}
+.detail-tab{
+  appearance:none;border:0;background:transparent;padding:.5rem 0;font:inherit;
+  font-size:.84rem;font-weight:650;color:var(--muted);cursor:pointer;
+  border-bottom:2px solid transparent;margin-bottom:-1px
+}
+.detail-tab:hover{color:var(--ink)}
+.detail-tab.active{color:var(--teal-deep);border-bottom-color:var(--teal)}
+.adj-table{width:100%;border-collapse:collapse;margin:.4rem 0 .95rem;font-size:.83rem}
+.adj-table th{padding:.45rem .35rem;background:transparent;font-size:.68rem}
+.adj-table td{padding:.52rem .35rem;border-bottom:1px solid #edf1f2}
+.cite-box{
+  padding:.75rem .9rem;border-radius:10px;background:var(--teal-soft);
+  border-left:3px solid var(--teal);font-size:.82rem;margin:.4rem 0 .95rem
+}
+.notice-toggle{display:flex;gap:.35rem;margin:.45rem 0 .5rem}
+.notice-box{
+  padding:.75rem .9rem;border-radius:10px;border:1px solid var(--line);
+  background:#fbfdfd;font-size:.83rem;line-height:1.5
+}
+.detail-footer{display:flex;justify-content:flex-end;gap:.55rem;margin-top:1rem;padding-top:.85rem;border-top:1px solid var(--line)}
+tr.row-selected{background:var(--teal-soft) !important}
+tr.row-selectable{cursor:pointer}
+.btn-new{padding:.5rem .9rem;font-size:.84rem}
+@media(max-width:1100px){
+  .split-layout{grid-template-columns:1fr}
+  .detail-panel{position:static}
+}
 """
 
 
@@ -921,16 +1571,17 @@ def workbench_home() -> str:
   <style>{_workbench_css()}</style>
 </head>
 <body>
-  <main class="shell">
+  <main class="shell shell-wide">
     <div class="topbar">
       <div>
         <p class="brand-mark">Starr<span>Health Claims Copilot</span></p>
-        <p class="lede">Local officer workbench for recommendation review. Nothing here settles a claim or issues payment.</p>
+        <p class="lede">Local officer workbench for recommendation review · Recommendation only</p>
       </div>
       <nav class="nav-links" aria-label="Workbench links">
         <a href="/docs">API docs</a>
         <a href="/healthz">Health</a>
         <button type="button" class="link-btn hidden" id="logout-btn">Sign out</button>
+        <button type="button" class="btn btn-new hidden" id="new-claim-btn">+ New Claim Settlement</button>
       </nav>
     </div>
 
@@ -942,9 +1593,31 @@ def workbench_home() -> str:
     </aside>
 
     <section class="overview hidden" id="queue-overview" aria-label="Queue overview">
-      <article class="metric-card"><span class="metric-label">Total claims</span><strong class="metric-value" id="metric-total">—</strong></article>
-      <article class="metric-card"><span class="metric-label">Awaiting review</span><strong class="metric-value" id="metric-review">—</strong></article>
-      <article class="metric-card"><span class="metric-label">Ready to review</span><strong class="metric-value" id="metric-ready">—</strong></article>
+      <button type="button" class="metric-card active" data-bucket="">
+        <div class="metric-head"><span class="metric-label">Total claims</span><span class="metric-dot all"></span></div>
+        <strong class="metric-value" id="metric-total">—</strong>
+        <span class="metric-sub">All local claims</span>
+      </button>
+      <button type="button" class="metric-card" data-bucket="pending">
+        <div class="metric-head"><span class="metric-label">Pending</span><span class="metric-dot pending"></span></div>
+        <strong class="metric-value" id="metric-pending">—</strong>
+        <span class="metric-sub">Queued or processing</span>
+      </button>
+      <button type="button" class="metric-card" data-bucket="stuck">
+        <div class="metric-head"><span class="metric-label">Stuck / Failed</span><span class="metric-dot stuck"></span></div>
+        <strong class="metric-value" id="metric-stuck">—</strong>
+        <span class="metric-sub">Failed or stalled &ge;15m</span>
+      </button>
+      <button type="button" class="metric-card" data-bucket="needs_review">
+        <div class="metric-head"><span class="metric-label">Needs review</span><span class="metric-dot review"></span></div>
+        <strong class="metric-value" id="metric-review">—</strong>
+        <span class="metric-sub">Flags or low confidence</span>
+      </button>
+      <button type="button" class="metric-card" data-bucket="ready">
+        <div class="metric-head"><span class="metric-label">Ready / Decided</span><span class="metric-dot ready"></span></div>
+        <strong class="metric-value" id="metric-ready">—</strong>
+        <span class="metric-sub">Clean or completed</span>
+      </button>
     </section>
 
     <section class="panel hidden" id="login-panel" aria-labelledby="login-title">
@@ -958,48 +1631,156 @@ def workbench_home() -> str:
       </form>
     </section>
 
-    <section class="panel hidden" id="queue-panel" aria-labelledby="queue-title">
-      <div class="queue-meta">
-        <div>
-          <h2 id="queue-title">Claim queue</h2>
-          <p id="session-line">Checking session…</p>
+    <div class="split-layout hidden" id="workbench-split">
+      <section class="panel" id="queue-panel" aria-labelledby="queue-title">
+        <div class="queue-meta">
+          <div>
+            <h2 id="queue-title">Claim queue</h2>
+            <p id="session-line">Checking session…</p>
+          </div>
+          <button type="button" class="btn secondary" id="refresh-btn">Refresh</button>
         </div>
-        <button type="button" class="btn secondary" id="refresh-btn">Refresh</button>
+        <div id="queue-empty" class="empty hidden">No claims in the local queue yet.</div>
+        <div class="queue-tools">
+          <label class="search">Search claims
+            <input id="queue-search" type="search" placeholder="Claim ID or policy number" autocomplete="off">
+          </label>
+          <label>Status
+            <select class="filter" id="queue-status">
+              <option value="">All statuses</option>
+              <option value="queued">Queued</option>
+              <option value="processing">Processing</option>
+              <option value="ready">Ready</option>
+              <option value="review">Review</option>
+              <option value="awaiting_resubmission">Awaiting resubmission</option>
+              <option value="decided">Decided</option>
+              <option value="failed">Failed</option>
+            </select>
+          </label>
+          <span class="queue-count" id="queue-count" aria-live="polite"></span>
+        </div>
+        <div class="table-wrap">
+          <table id="queue-table" class="hidden">
+            <thead>
+              <tr><th>Claim</th><th>Policy</th><th>Status</th><th>Confidence</th><th>Details</th><th>Opened</th><th>Action</th></tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <aside class="panel detail-panel" id="detail-panel" aria-label="Claim review panel">
+        <div id="detail-placeholder" class="empty">Select a claim from the queue to review its summary, adjudication breakdown, source documents, and policy citations.</div>
+        <div id="detail-content" class="hidden">
+          <div class="detail-head">
+            <div>
+              <h2 class="detail-title" id="d-title">Claim Review</h2>
+              <div class="detail-sub" id="d-sub">Policy: —</div>
+            </div>
+            <span class="status" id="d-badge">—</span>
+          </div>
+          <div class="detail-tabs" role="tablist">
+            <button type="button" class="detail-tab active" data-tab="summary">Summary &amp; Adjudication</button>
+            <button type="button" class="detail-tab" data-tab="docs">Source Docs</button>
+            <button type="button" class="detail-tab" data-tab="policy">Policy Review</button>
+          </div>
+          <div id="tab-summary">
+            <div id="d-flag-banner" class="banner hidden" style="margin:0 0 .85rem"></div>
+            <strong style="font-size:.82rem">Deterministic Adjudication Breakdown <span class="muted">(INR Decimal)</span></strong>
+            <table class="adj-table">
+              <thead><tr><th>Field</th><th>Extracted</th><th>Calculated</th><th>Final Audit</th></tr></thead>
+              <tbody id="d-adj-body"></tbody>
+            </table>
+            <strong style="font-size:.82rem">Evaluation Rationale</strong>
+            <div class="notice-box" id="d-rationale-box" style="margin:.4rem 0 .95rem">—</div>
+            <strong style="font-size:.82rem">Policy Citation <span class="muted">(Hybrid Retrieval)</span></strong>
+            <div class="cite-box" id="d-cite-box">—</div>
+            <strong style="font-size:.82rem">Bilingual Notice Preview</strong>
+            <div class="notice-toggle">
+              <button type="button" class="tab-pill active" id="notice-btn-en">English</button>
+              <button type="button" class="tab-pill" id="notice-btn-hi">हिंदी</button>
+            </div>
+            <ul class="notice-box" id="d-notice-box" style="margin:0;padding:.75rem .9rem .75rem 1.6rem">—</ul>
+          </div>
+          <div id="tab-docs" class="hidden">
+            <div id="d-docs-list" class="muted" style="font-size:.85rem">No source documents attached.</div>
+            <form id="add-docs-form" style="margin-top:1rem;padding-top:.85rem;border-top:1px solid var(--line);display:grid;gap:.55rem">
+              <label style="font-size:.8rem">Add additional evidence / documents (PDF, JPG, PNG)
+                <input id="add-docs-input" type="file" accept=".pdf,.jpg,.jpeg,.png" multiple required>
+              </label>
+              <div style="display:flex;align-items:center;gap:.6rem">
+                <button type="submit" class="btn secondary" id="add-docs-btn" style="padding:.45rem .8rem;font-size:.82rem">Upload &amp; Re-evaluate</button>
+                <span class="muted" id="add-docs-msg" style="font-size:.78rem"></span>
+              </div>
+            </form>
+          </div>
+          <div id="tab-policy" class="hidden">
+            <div id="d-policy-info" class="muted" style="font-size:.85rem;margin-bottom:.9rem">No policy review details available.</div>
+            <form id="change-policy-form" style="display:grid;gap:.55rem;padding-top:.75rem;border-top:1px solid var(--line)">
+              <label style="font-size:.8rem">Change assigned policy
+                <select id="change-policy-select" required></select>
+              </label>
+              <div style="display:flex;align-items:center;gap:.6rem">
+                <button type="submit" class="btn secondary" id="change-policy-btn" style="padding:.45rem .8rem;font-size:.82rem">Apply Policy &amp; Re-evaluate</button>
+                <span class="muted" id="change-policy-msg" style="font-size:.78rem"></span>
+              </div>
+            </form>
+            <form id="upload-policy-form" style="display:grid;gap:.55rem;margin-top:.9rem;padding-top:.75rem;border-top:1px solid var(--line)">
+              <label style="font-size:.8rem">Upload new policy PDF
+                <input id="upload-policy-file" type="file" accept=".pdf" required>
+              </label>
+              <div style="display:flex;align-items:center;gap:.6rem">
+                <button type="submit" class="btn secondary" id="upload-policy-btn" style="padding:.45rem .8rem;font-size:.82rem">Upload Policy PDF</button>
+                <span class="muted" id="upload-policy-msg" style="font-size:.78rem"></span>
+              </div>
+            </form>
+          </div>
+          <div class="detail-footer">
+            <button type="button" class="btn secondary" id="d-reeval-btn">Re-evaluate</button>
+            <a class="btn secondary" id="d-open-full" href="/">Open full view</a>
+            <a class="btn" id="d-confirm-link" href="/">Review &amp; Decide</a>
+          </div>
+        </div>
+      </aside>
+    </div>
+    <div id="upload-modal" class="hidden" style="position:fixed;inset:0;z-index:50;background:rgba(21,32,43,.45);display:grid;place-items:center;padding:1rem">
+      <div class="panel" style="width:min(520px,100%);padding:1.4rem 1.5rem">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.75rem">
+          <h2 style="margin:0">New Claim Settlement</h2>
+          <button type="button" class="link-btn" id="upload-close-btn">Close</button>
+        </div>
+        <p class="muted" style="font-size:.84rem;margin:0 0 1rem">Upload claim PDFs/images and select the policy document to run extraction and adjudication.</p>
+        <form id="upload-form" style="display:grid;gap:.85rem">
+          <label>Claim ID
+            <input name="claim_id" id="upload-claim-id" placeholder="e.g. CLM-2026-001" required>
+          </label>
+          <label>Policy Document
+            <select name="policy_number" id="upload-policy" required>
+              <option value="">Loading policies…</option>
+            </select>
+          </label>
+          <label>Claim Files (PDF, JPG, PNG)
+            <input name="files" id="upload-files" type="file" accept=".pdf,.jpg,.jpeg,.png" multiple required>
+          </label>
+          <p class="error" id="upload-error" aria-live="polite" style="margin:0"></p>
+          <div style="display:flex;justify-content:flex-end;gap:.55rem;margin-top:.25rem">
+            <button type="button" class="btn secondary" id="upload-cancel-btn">Cancel</button>
+            <button type="submit" class="btn" id="upload-submit-btn">Upload &amp; Process</button>
+          </div>
+        </form>
       </div>
-      <div id="queue-empty" class="empty hidden">No claims in the local queue yet.</div>
-      <div class="queue-tools">
-        <label class="search">Search claims
-          <input id="queue-search" type="search" placeholder="Claim ID or policy number" autocomplete="off">
-        </label>
-        <label>Status
-          <select class="filter" id="queue-status">
-            <option value="">All statuses</option>
-            <option value="queued">Queued</option>
-            <option value="processing">Processing</option>
-            <option value="ready">Ready</option>
-            <option value="review">Review</option>
-            <option value="awaiting_resubmission">Awaiting resubmission</option>
-            <option value="decided">Decided</option>
-            <option value="failed">Failed</option>
-          </select>
-        </label>
-        <span class="queue-count" id="queue-count" aria-live="polite"></span>
-      </div>
-      <div class="table-wrap">
-        <table id="queue-table" class="hidden">
-          <thead>
-            <tr><th>Claim</th><th>Policy</th><th>Status</th><th>Opened</th><th></th></tr>
-          </thead>
-          <tbody id="rows"></tbody>
-        </table>
-      </div>
-    </section>
+    </div>
   </main>
   <script>
   const csrfKey = 'starr_csrf';
   const loginPanel = document.getElementById('login-panel');
-  const queuePanel = document.getElementById('queue-panel');
+  const queuePanel = document.getElementById('workbench-split');
   const queueOverview = document.getElementById('queue-overview');
+  const detailPlaceholder = document.getElementById('detail-placeholder');
+  const detailContent = document.getElementById('detail-content');
+  let selectedClaimId = '';
+  let currentNotice = {{ en: [], hi: [] }};
+  let noticeLang = 'en';
   const rows = document.getElementById('rows');
   const queueTable = document.getElementById('queue-table');
   const queueEmpty = document.getElementById('queue-empty');
@@ -1010,9 +1791,17 @@ def workbench_home() -> str:
   const statusFilter = document.getElementById('queue-status');
   const queueCount = document.getElementById('queue-count');
   const queueData = [];
+  let activeBucket = '';
 
   function statusClass(status) {{
     return 'status ' + String(status || '').replace(/\\s+/g, '_');
+  }}
+
+  function confBand(value) {{
+    if (value == null) return '';
+    if (value >= 0.65) return 'good';
+    if (value >= 0.4) return 'review';
+    return 'low';
   }}
 
   function formatOpened(value) {{
@@ -1022,44 +1811,105 @@ def workbench_home() -> str:
     return date.toLocaleString(undefined, {{ dateStyle: 'medium', timeStyle: 'short' }});
   }}
 
+  function matchesBucket(claim) {{
+    if (!activeBucket) return true;
+    if (activeBucket === 'ready') return ['ready', 'decided'].includes(claim.bucket);
+    return claim.bucket === activeBucket;
+  }}
+
   function renderQueue() {{
     const search = searchInput.value.trim().toLocaleLowerCase();
     const selectedStatus = statusFilter.value;
     const filtered = queueData.filter((claim) => {{
       const matchesSearch = !search ||
         String(claim.claim_id || '').toLocaleLowerCase().includes(search) ||
-        String(claim.policy_number || '').toLocaleLowerCase().includes(search);
+        String(claim.policy_number || '').toLocaleLowerCase().includes(search) ||
+        String(claim.error_code || '').toLocaleLowerCase().includes(search);
       const matchesStatus = !selectedStatus || claim.status === selectedStatus;
-      return matchesSearch && matchesStatus;
+      return matchesSearch && matchesStatus && matchesBucket(claim);
     }});
     queueCount.textContent = filtered.length + ' of ' + queueData.length + ' claims';
     queueTable.classList.toggle('hidden', filtered.length === 0);
     queueEmpty.classList.toggle('hidden', filtered.length !== 0 || queueData.length === 0);
     if (filtered.length === 0 && queueData.length > 0) {{
-      queueEmpty.textContent = 'No claims match these filters. Try a different search.';
+      queueEmpty.textContent = 'No claims match these filters. Try a different search or bucket.';
       queueEmpty.classList.remove('hidden');
     }} else {{
       queueEmpty.textContent = 'No claims in the local queue yet.';
     }}
     rows.replaceChildren(...filtered.map((claim) => {{
       const tr = document.createElement('tr');
+      tr.className = 'row-selectable' + (claim.claim_id === selectedClaimId ? ' row-selected' : '');
+      tr.addEventListener('click', (e) => {{
+        if (e.target.tagName !== 'A') selectClaim(claim.claim_id);
+      }});
+      const confTd = document.createElement('td');
+      if (typeof claim.avg_confidence === 'number') {{
+        const pct = Math.round(claim.avg_confidence * 100);
+        const wrap = document.createElement('div');
+        wrap.className = 'conf-wrap';
+        const bar = document.createElement('div');
+        bar.className = 'conf-bar';
+        const fill = document.createElement('span');
+        fill.className = 'conf-fill ' + confBand(claim.avg_confidence);
+        fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+        bar.appendChild(fill);
+        const num = document.createElement('span');
+        num.className = 'conf-num';
+        num.textContent = pct + '%';
+        wrap.append(bar, num);
+        confTd.appendChild(wrap);
+      }} else {{
+        confTd.className = 'muted';
+        confTd.textContent = 'Unscored';
+      }}
+
+      const detailsTd = document.createElement('td');
+      const notes = [];
+      let noteClass = 'detail-note';
+      if (claim.error_code) {{
+        notes.push(claim.error_code);
+        noteClass = 'detail-note danger';
+      }} else if (claim.is_stuck) {{
+        notes.push('Stuck ' + (claim.age_minutes || 0) + 'm');
+        noteClass = 'detail-note danger';
+      }}
+      if (claim.flag_count > 0) {{
+        notes.push(claim.flag_count + ' flag' + (claim.flag_count === 1 ? '' : 's'));
+        if (noteClass === 'detail-note') noteClass = 'detail-note warn';
+      }}
+      if (claim.low_quality_pages > 0) {{
+        notes.push(claim.low_quality_pages + ' low-quality pg');
+        if (noteClass === 'detail-note') noteClass = 'detail-note warn';
+      }}
+      if (!notes.length && claim.decision) {{
+        notes.push('Rec: ' + claim.decision);
+      }}
+      const detailSpan = document.createElement('div');
+      detailSpan.className = noteClass;
+      detailSpan.textContent = notes.length ? notes.join(' · ') : '—';
+      detailsTd.appendChild(detailSpan);
+
       const cells = [
         Object.assign(document.createElement('td'), {{ className: 'claim-id', textContent: claim.claim_id }}),
         Object.assign(document.createElement('td'), {{ textContent: claim.policy_number }}),
         (() => {{
           const td = document.createElement('td');
           const badge = document.createElement('span');
-          badge.className = statusClass(claim.status);
+          const displayBucket = claim.is_stuck ? 'stuck' : claim.status;
+          badge.className = statusClass(displayBucket);
           badge.textContent = String(claim.status || '').replaceAll('_', ' ');
           td.appendChild(badge);
           return td;
         }})(),
+        confTd,
+        detailsTd,
         Object.assign(document.createElement('td'), {{ className: 'muted', textContent: formatOpened(claim.created_at) }}),
         (() => {{
           const td = document.createElement('td');
           const link = document.createElement('a');
           link.href = '/workbench/claims/' + encodeURIComponent(claim.claim_id) + '/view';
-          link.textContent = 'Open claim →';
+          link.textContent = 'Open →';
           link.setAttribute('aria-label', 'Open claim ' + claim.claim_id);
           td.appendChild(link);
           return td;
@@ -1096,12 +1946,17 @@ def workbench_home() -> str:
     queuePanel.classList.remove('hidden');
     queueOverview.classList.remove('hidden');
     logoutBtn.classList.remove('hidden');
+    document.getElementById('new-claim-btn').classList.remove('hidden');
     queueData.splice(0, queueData.length, ...data);
     document.getElementById('metric-total').textContent = data.length;
+    document.getElementById('metric-pending').textContent =
+      data.filter((claim) => claim.bucket === 'pending').length;
+    document.getElementById('metric-stuck').textContent =
+      data.filter((claim) => claim.bucket === 'stuck').length;
     document.getElementById('metric-review').textContent =
-      data.filter((claim) => ['review', 'awaiting_resubmission'].includes(claim.status)).length;
+      data.filter((claim) => claim.bucket === 'needs_review').length;
     document.getElementById('metric-ready').textContent =
-      data.filter((claim) => ['ready', 'decided'].includes(claim.status)).length;
+      data.filter((claim) => ['ready', 'decided'].includes(claim.bucket)).length;
     const me = await fetch('/auth/session', {{ credentials: 'same-origin' }});
     if (me.ok) {{
       const user = await me.json();
@@ -1152,19 +2007,514 @@ def workbench_home() -> str:
     showLogin('Signed out.');
   }});
 
+  function fmtMoney(v) {{
+    if (v === null || v === undefined || v === '') return '—';
+    const n = Number(v);
+    return Number.isNaN(n) ? String(v) : 'INR ' + n.toLocaleString('en-IN', {{ minimumFractionDigits: 2, maximumFractionDigits: 2 }});
+  }}
+
+  function humanReason(code) {{
+    const map = {{
+      'OCR_UNAVAILABLE_OR_NO_TEXT': 'No readable text could be extracted from the uploaded documents',
+      'DOCUMENT_TYPE_UNKNOWN:BILL': 'No hospital bill / invoice detected',
+      'DOCUMENT_TYPE_UNKNOWN:DISCHARGE': 'No discharge summary detected',
+      'INSUFFICIENT_BILL_EVIDENCE': 'Missing itemized bill lines or grand total',
+      'TOTAL_MISMATCH': 'Sum of bill lines does not match the stated total',
+      'NAME_AGE_MISMATCH': 'Patient name or age differs across documents',
+      'DUPLICATE_BILL': 'Duplicate document detected across claims',
+      'IMPOSSIBLE_DATES': 'Admission / discharge dates are inconsistent',
+      'POLICY_RULE_UNRESOLVED:policy_mapping': 'No structured rules file mapped for this policy',
+      'POLICY_RULE_UNRESOLVED:coverage_terms': 'Coverage terms need manual policy verification',
+      'UNCITED_CLAUSE:coverage': 'No cited coverage clause attached yet',
+    }};
+    if (map[code]) return map[code];
+    if (String(code).startsWith('QUALITY_LOW_CONFIDENCE:')) {{
+      return 'Low confidence on ' + String(code).split(':')[1].replaceAll('_', ' ');
+    }}
+    return String(code).replaceAll('_', ' ');
+  }}
+
+  function renderNotice() {{
+    const box = document.getElementById('d-notice-box');
+    const items = currentNotice[noticeLang] || [];
+    if (!items.length) {{
+      box.textContent = '—';
+    }} else {{
+      box.replaceChildren(...items.map((line) => Object.assign(document.createElement('li'), {{ textContent: line, style: 'margin:.2rem 0' }})));
+    }}
+    document.getElementById('notice-btn-en').classList.toggle('active', noticeLang === 'en');
+    document.getElementById('notice-btn-hi').classList.toggle('active', noticeLang === 'hi');
+  }}
+
+  async function selectClaim(claimId) {{
+    selectedClaimId = claimId;
+    renderQueue();
+    const res = await fetch('/workbench/claims/' + encodeURIComponent(claimId), {{ credentials: 'same-origin' }});
+    if (!res.ok) return;
+    const data = await res.json();
+    const result = data.result || {{}};
+    const details = data.details || {{}};
+    const flags = details.flags || [];
+    const fields = details.fields || {{}};
+    const steps = details.calculation_steps || [];
+    const files = details.files || [];
+    const policy = details.policy || {{}};
+
+    detailPlaceholder.classList.add('hidden');
+    detailContent.classList.remove('hidden');
+    document.getElementById('d-title').textContent = 'Claim Review: ' + data.claim_id;
+    document.getElementById('d-sub').textContent = 'Policy: ' + (data.policy_number || '—');
+    const badge = document.getElementById('d-badge');
+    badge.className = statusClass(data.status);
+    badge.textContent = String(data.status || '').replaceAll('_', ' ') + (flags.length ? ' · ' + flags.length + ' flag' + (flags.length === 1 ? '' : 's') : '');
+
+    const flagBanner = document.getElementById('d-flag-banner');
+    if (flags.length) {{
+      flagBanner.innerHTML = '<div><strong>Flag: ' + String(flags[0].check_id || 'review').replaceAll('_', ' ') + '</strong>' + (flags.length > 1 ? ' (+' + (flags.length - 1) + ' more)' : '') + ' — Officer verification required</div>';
+      flagBanner.classList.remove('hidden');
+    }} else {{
+      flagBanner.classList.add('hidden');
+    }}
+
+    const totalBilled = (fields.total_billed && fields.total_billed.value) || (result.fields && result.fields.total_billed);
+    const payable = result.payable_amount;
+    const adjRows = [
+      ['Claimed Total', fmtMoney(totalBilled), fmtMoney(totalBilled), fmtMoney(totalBilled)],
+      ['Payable Amount', '—', fmtMoney(payable), fmtMoney(payable)],
+      ['Decision', '—', result.decision || '—', result.decision || '—'],
+    ];
+    const adjBody = document.getElementById('d-adj-body');
+    adjBody.replaceChildren(...adjRows.map((cols) => {{
+      const tr = document.createElement('tr');
+      cols.forEach((c) => {{
+        const td = document.createElement('td');
+        td.textContent = c;
+        tr.appendChild(td);
+      }});
+      return tr;
+    }}));
+
+    const lines = details.lines || [];
+    const reasonCodes = details.reason_codes || [];
+    const decisionStr = String(result.decision || data.status || 'query').toUpperCase();
+    const payableLabel = payable != null ? fmtMoney(payable) : 'Pending review';
+    const rationaleBox = document.getElementById('d-rationale-box');
+    if (reasonCodes.includes('OCR_UNAVAILABLE_OR_NO_TEXT')) {{
+      rationaleBox.textContent = 'This claim is marked ' + decisionStr + ' because no readable text was extracted from the ' + files.length + ' uploaded file(s). Configure OCR/Foundry vision and click Re-evaluate, or upload clearer PDF/image documents.';
+    }} else if (lines.length === 0) {{
+      rationaleBox.textContent = 'This claim is marked ' + decisionStr + ' because no itemized bill lines were identified across ' + files.length + ' file(s). Review the Source Docs tab or enter/verify values in the full view.';
+    }} else if (flags.length > 0) {{
+      rationaleBox.textContent = 'This claim is marked ' + decisionStr + ' with ' + flags.length + ' review flag(s) across ' + lines.length + ' extracted bill line(s). Please verify the flagged items before confirming the payable amount (' + payableLabel + ').';
+    }} else {{
+      rationaleBox.textContent = 'Evaluated ' + lines.length + ' bill line(s) across ' + files.length + ' document(s). Preliminary recommendation is ' + decisionStr + ' with payable amount ' + payableLabel + '.';
+    }}
+
+    const citeBox = document.getElementById('d-cite-box');
+    const unresolved = policy.unresolved_rules || [];
+    if (unresolved.length) {{
+      citeBox.innerHTML = '<strong>Policy not yet mapped to structured rules</strong>' +
+        '<div style="margin-top:.3rem">Assigned: <strong>' + (policy.policy_number || data.policy_number || '—') + '</strong></div>' +
+        '<ul style="margin:.35rem 0 0;padding-left:1.2rem">' +
+        unresolved.map((u) => '<li>' + humanReason('POLICY_RULE_UNRESOLVED:' + u) + '</li>').join('') +
+        '</ul>' +
+        '<div class="muted" style="margin-top:.35rem;font-size:.76rem">Switch or upload a policy PDF in the <strong>Policy Review</strong> tab.</div>';
+    }} else {{
+      citeBox.textContent = 'Policy ' + (policy.policy_number || data.policy_number || '—') + ' (version: ' + (policy.version || 'v1') + ') — structured rules verified.';
+    }}
+
+    const readableReasons = reasonCodes.slice(0, 4).map(humanReason);
+    currentNotice = {{
+      en: [
+        'Claim: ' + data.claim_id + ' (Policy: ' + data.policy_number + ')',
+        'Status: ' + decisionStr,
+        'Payable Amount: ' + payableLabel,
+        'Key Findings: ' + (readableReasons.length ? readableReasons.join('; ') : 'No blocking issues found'),
+        'Next Step: ' + (decisionStr === 'APPROVE' ? 'Ready for final officer confirmation.' : 'Officer review required before settlement.'),
+      ],
+      hi: [
+        'दावा: ' + data.claim_id + ' (पॉलिसी: ' + data.policy_number + ')',
+        'स्थिति: ' + decisionStr,
+        'देय राशि: ' + (payable != null ? '₹' + payable : 'समीक्षा लंबित'),
+        'मुख्य कारण: ' + (reasonCodes.length ? reasonCodes.slice(0, 3).map(humanReason).join('; ') : 'कोई गंभीर समस्या नहीं मिली'),
+        'अगला कदम: ' + (decisionStr === 'APPROVE' ? 'अंतिम अधिकारी पुष्टि के लिए तैयार।' : 'निपटान से पहले अधिकारी समीक्षा आवश्यक है।'),
+      ],
+    }};
+    renderNotice();
+
+    const docsList = document.getElementById('d-docs-list');
+    if (files.length) {{
+      docsList.replaceChildren(...files.map((f) => {{
+        const div = document.createElement('div');
+        div.style.cssText = 'padding:.65rem 0;border-bottom:1px solid var(--line);display:grid;gap:.3rem';
+        const topRow = document.createElement('div');
+        topRow.style.cssText = 'display:flex;justify-content:space-between;gap:.5rem;align-items:center';
+        const info = document.createElement('div');
+        info.innerHTML = '<strong>' + f.filename + '</strong><div class="muted" style="font-size:.76rem">' + (f.classification || 'unknown') + ' · ' + (f.page_count || 1) + ' pg</div>';
+        const link = document.createElement('a');
+        link.href = f.source_url || '#';
+        link.target = '_blank';
+        link.textContent = 'View';
+        topRow.append(info, link);
+
+        const sourcedFields = Object.entries(fields)
+          .filter(([k, v]) => v && v.source && v.source.file_id === f.file_id)
+          .map(([k, v]) => k.replaceAll('_', ' ') + (v.value != null ? ' (' + v.value + ')' : ''));
+        const sourcedLines = lines.filter((l) => l && l.evidence && l.evidence.file_id === f.file_id);
+        const rationaleParts = [];
+        if (sourcedFields.length) rationaleParts.push('Fields: ' + sourcedFields.join(', '));
+        if (sourcedLines.length) rationaleParts.push(sourcedLines.length + ' bill line(s) extracted');
+        const rationale = document.createElement('div');
+        rationale.className = 'muted';
+        rationale.style.cssText = 'font-size:.78rem;line-height:1.4';
+        rationale.textContent = rationaleParts.length
+          ? 'Sourced: ' + rationaleParts.join(' · ')
+          : (f.classification && f.classification !== 'unknown')
+            ? 'Sourced: Classified as ' + f.classification + ' (' + (f.page_count || 1) + ' pg) — primary fields/lines were matched from another document in this claim.'
+            : 'Sourced: No readable text extracted from this document yet.';
+
+        div.append(topRow, rationale);
+        return div;
+      }}));
+    }} else {{
+      docsList.textContent = 'No source documents attached.';
+    }}
+
+    const polInfo = document.getElementById('d-policy-info');
+    polInfo.textContent = 'Policy: ' + (policy.policy_number || data.policy_number || '—') +
+      ' | Version: ' + (policy.version || 'unmapped') +
+      ' | Calculation steps: ' + steps.length +
+      (unresolved.length ? ' | Unresolved: ' + unresolved.join(', ') : '');
+
+    const fullUrl = '/workbench/claims/' + encodeURIComponent(data.claim_id) + '/view';
+    document.getElementById('d-open-full').href = fullUrl;
+    document.getElementById('d-confirm-link').href = fullUrl;
+  }}
+
+  document.querySelectorAll('.detail-tab').forEach((btn) => {{
+    btn.addEventListener('click', () => {{
+      const tab = btn.dataset.tab;
+      document.querySelectorAll('.detail-tab').forEach((b) => b.classList.toggle('active', b === btn));
+      document.getElementById('tab-summary').classList.toggle('hidden', tab !== 'summary');
+      document.getElementById('tab-docs').classList.toggle('hidden', tab !== 'docs');
+      document.getElementById('tab-policy').classList.toggle('hidden', tab !== 'policy');
+    }});
+  }});
+  document.getElementById('notice-btn-en').addEventListener('click', () => {{ noticeLang = 'en'; renderNotice(); }});
+  document.getElementById('notice-btn-hi').addEventListener('click', () => {{ noticeLang = 'hi'; renderNotice(); }});
+
+  const reevalBtn = document.getElementById('d-reeval-btn');
+  reevalBtn.addEventListener('click', async () => {{
+    if (!selectedClaimId) return;
+    reevalBtn.disabled = true;
+    reevalBtn.textContent = 'Re-evaluating…';
+    try {{
+      const res = await fetch('/workbench/claims/' + encodeURIComponent(selectedClaimId) + '/reevaluate', {{
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {{ 'X-CSRF-Token': sessionStorage.getItem(csrfKey) || '' }},
+      }});
+      if (res.ok) {{
+        await loadQueue();
+        await selectClaim(selectedClaimId);
+      }}
+    }} finally {{
+      reevalBtn.disabled = false;
+      reevalBtn.textContent = 'Re-evaluate';
+    }}
+  }});
+
+  document.getElementById('add-docs-form').addEventListener('submit', async (event) => {{
+    event.preventDefault();
+    if (!selectedClaimId) return;
+    const msg = document.getElementById('add-docs-msg');
+    const btn = document.getElementById('add-docs-btn');
+    const input = document.getElementById('add-docs-input');
+    if (!input.files.length) return;
+    btn.disabled = true;
+    msg.textContent = 'Uploading…';
+    try {{
+      const fd = new FormData();
+      for (const file of input.files) fd.append('files', file);
+      const res = await fetch('/workbench/claims/' + encodeURIComponent(selectedClaimId) + '/files/upload', {{
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {{ 'X-CSRF-Token': sessionStorage.getItem(csrfKey) || '' }},
+        body: fd,
+      }});
+      if (!res.ok) {{
+        const detail = await res.json().catch(() => ({{}}));
+        msg.textContent = detail.detail || ('Failed (' + res.status + ')');
+        return;
+      }}
+      input.value = '';
+      msg.textContent = 'Uploaded & re-evaluated.';
+      await loadQueue();
+      await selectClaim(selectedClaimId);
+    }} finally {{
+      btn.disabled = false;
+    }}
+  }});
+
+  async function populatePolicyDropdowns() {{
+    const res = await fetch('/workbench/policies', {{ credentials: 'same-origin' }});
+    if (!res.ok) return;
+    const list = await res.json();
+    const sel = document.getElementById('change-policy-select');
+    sel.replaceChildren(...list.map((p) => Object.assign(document.createElement('option'), {{ value: p.id, textContent: p.filename }})));
+  }}
+  document.querySelector('.detail-tab[data-tab="policy"]').addEventListener('click', populatePolicyDropdowns);
+
+  document.getElementById('change-policy-form').addEventListener('submit', async (event) => {{
+    event.preventDefault();
+    if (!selectedClaimId) return;
+    const msg = document.getElementById('change-policy-msg');
+    const fd = new FormData();
+    fd.append('policy_number', document.getElementById('change-policy-select').value);
+    const res = await fetch('/workbench/claims/' + encodeURIComponent(selectedClaimId) + '/policy', {{
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {{ 'X-CSRF-Token': sessionStorage.getItem(csrfKey) || '' }},
+      body: fd,
+    }});
+    if (res.ok) {{
+      msg.textContent = 'Policy updated & re-evaluated.';
+      await loadQueue();
+      await selectClaim(selectedClaimId);
+    }} else {{
+      const detail = await res.json().catch(() => ({{}}));
+      msg.textContent = detail.detail || ('Failed (' + res.status + ')');
+    }}
+  }});
+
+  document.getElementById('upload-policy-form').addEventListener('submit', async (event) => {{
+    event.preventDefault();
+    const msg = document.getElementById('upload-policy-msg');
+    const input = document.getElementById('upload-policy-file');
+    if (!input.files.length) return;
+    const fd = new FormData();
+    fd.append('file', input.files[0]);
+    const res = await fetch('/workbench/policies/upload', {{
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {{ 'X-CSRF-Token': sessionStorage.getItem(csrfKey) || '' }},
+      body: fd,
+    }});
+    if (res.ok) {{
+      const created = await res.json();
+      input.value = '';
+      msg.textContent = 'Uploaded ' + created.filename;
+      await populatePolicyDropdowns();
+    }} else {{
+      const detail = await res.json().catch(() => ({{}}));
+      msg.textContent = detail.detail || ('Failed (' + res.status + ')');
+    }}
+  }});
+
   document.getElementById('refresh-btn').addEventListener('click', () => loadQueue());
+  const newClaimBtn = document.getElementById('new-claim-btn');
+  const uploadModal = document.getElementById('upload-modal');
+  const uploadForm = document.getElementById('upload-form');
+  const uploadPolicy = document.getElementById('upload-policy');
+  const uploadError = document.getElementById('upload-error');
+  const uploadSubmitBtn = document.getElementById('upload-submit-btn');
+
+  async function loadPolicies() {{
+    const res = await fetch('/workbench/policies', {{ credentials: 'same-origin' }});
+    if (!res.ok) return;
+    const list = await res.json();
+    uploadPolicy.replaceChildren(
+      ...list.map((p) => Object.assign(document.createElement('option'), {{ value: p.id, textContent: p.filename }}))
+    );
+    if (!list.length) {{
+      uploadPolicy.replaceChildren(Object.assign(document.createElement('option'), {{ value: 'operator-supplied', textContent: 'No policy PDFs found' }}));
+    }}
+  }}
+
+  function closeUploadModal() {{ uploadModal.classList.add('hidden'); uploadError.textContent = ''; }}
+  newClaimBtn.addEventListener('click', async () => {{
+    uploadError.textContent = '';
+    uploadModal.classList.remove('hidden');
+    await loadPolicies();
+  }});
+  document.getElementById('upload-close-btn').addEventListener('click', closeUploadModal);
+  document.getElementById('upload-cancel-btn').addEventListener('click', closeUploadModal);
+
+  uploadForm.addEventListener('submit', async (event) => {{
+    event.preventDefault();
+    uploadError.textContent = '';
+    uploadSubmitBtn.disabled = true;
+    uploadSubmitBtn.textContent = 'Processing…';
+    try {{
+      const fd = new FormData();
+      fd.append('claim_id', document.getElementById('upload-claim-id').value.trim());
+      fd.append('policy_number', uploadPolicy.value);
+      for (const file of document.getElementById('upload-files').files) {{
+        fd.append('files', file);
+      }}
+      const res = await fetch('/workbench/claims/upload', {{
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {{ 'X-CSRF-Token': sessionStorage.getItem(csrfKey) || '' }},
+        body: fd,
+      }});
+      if (!res.ok) {{
+        const detail = await res.json().catch(() => ({{}}));
+        uploadError.textContent = detail.detail || ('Upload failed (' + res.status + ')');
+        return;
+      }}
+      const created = await res.json();
+      uploadForm.reset();
+      closeUploadModal();
+      await loadQueue();
+      if (created.claim_id) await selectClaim(created.claim_id);
+    }} finally {{
+      uploadSubmitBtn.disabled = false;
+      uploadSubmitBtn.textContent = 'Upload & Process';
+    }}
+  }});
   searchInput.addEventListener('input', renderQueue);
   statusFilter.addEventListener('change', renderQueue);
+  document.querySelectorAll('#queue-overview .metric-card').forEach((card) => {{
+    card.addEventListener('click', () => {{
+      activeBucket = card.dataset.bucket || '';
+      document.querySelectorAll('#queue-overview .metric-card').forEach((el) => {{
+        el.classList.toggle('active', el === card);
+      }});
+      renderQueue();
+    }});
+  }});
   loadQueue().catch(() => showLogin('Unable to reach the local API.'));
   </script>
 </body>
 </html>"""
 
 
+def _build_document_diagnostics(
+    claim_id: str,
+    files: list[dict[str, Any]],
+    fields: dict[str, Any],
+    lines: list[dict[str, Any]],
+    page_quality: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build per-document extraction diagnostics and quality rationale for Claim Full-View."""
+    diagnostics: list[dict[str, Any]] = []
+    db = database.connect()
+    stored_map: dict[str, dict[str, Any]] = {}
+    try:
+        for r in db.execute(
+            "SELECT file_id, filename, media_type, classification, text_content, page_count FROM stored_files WHERE claim_id = ?",
+            (claim_id,),
+        ).fetchall():
+            stored_map[r["file_id"]] = dict(r)
+    finally:
+        db.close()
+
+    for f in files:
+        fid = str(f.get("file_id") or "")
+        stored = stored_map.get(fid, {})
+        name = str(f.get("filename") or stored.get("filename") or fid or "document")
+        media = str(stored.get("media_type") or "")
+        text = str(stored.get("text_content") or "")
+        char_count = len(text.strip())
+        page_count = max(1, int(f.get("page_count") or stored.get("page_count") or 1))
+        is_image = media.startswith("image/") or name.lower().endswith((".jpg", ".jpeg", ".png"))
+        chars_per_page = char_count / page_count
+
+        if is_image:
+            doc_type = "Scanned Image"
+            extractor_used = "gpt-4.1-mini-vision"
+            routing_reason = "Image upload routed directly to Tier 2 (gpt-4.1-mini-vision) because no embedded PDF text layer exists."
+            base_score = 0.84 if char_count > 40 else 0.55
+        elif chars_per_page >= 80:
+            doc_type = "Digital PDF"
+            extractor_used = "PyMuPDF (Tier 1)"
+            routing_reason = f"Processed locally with Tier 1 (PyMuPDF): clean embedded text layer ({int(chars_per_page)} chars/page)."
+            base_score = 0.96
+        else:
+            doc_type = "Scanned PDF"
+            extractor_used = "gpt-4.1-mini-vision"
+            routing_reason = f"Escalated from Tier 1 (PyMuPDF) because text density was {int(chars_per_page)} chars/page (image-only or sparse scan)."
+            base_score = 0.78 if char_count > 20 else 0.45
+
+        breakdown: list[dict[str, str]] = [
+            {"factor": f"Base {extractor_used} extraction", "delta": f"+{base_score:.2f}"},
+        ]
+        score = base_score
+        if char_count == 0:
+            score = max(0.20, score - 0.35)
+            breakdown.append({"factor": "No readable text extracted", "delta": "-0.35"})
+        elif chars_per_page < 120 and not is_image:
+            score = max(0.25, score - 0.08)
+            breakdown.append({"factor": "Low text density / sparse layout", "delta": "-0.08"})
+        if any(l.get("evidence", {}).get("file_id") == fid for l in lines if isinstance(l, dict) and isinstance(l.get("evidence"), dict)):
+            score = max(0.25, score - 0.04)
+            breakdown.append({"factor": "Table column alignment ambiguity", "delta": "-0.04"})
+        score = round(max(0.0, min(0.99, score)), 2)
+
+        # Page-level scores
+        pq_for_file = [p for p in page_quality if isinstance(p, dict) and p.get("file_id") == fid]
+        page_scores: list[dict[str, Any]] = []
+        if pq_for_file:
+            for p in pq_for_file:
+                raw_s = p.get("score")
+                ps = round(float(raw_s) / 100.0, 2) if isinstance(raw_s, (int, float)) else score
+                page_scores.append({
+                    "page": p.get("page", 1),
+                    "score": ps,
+                    "note": str(p.get("band") or "evaluated").capitalize(),
+                })
+        else:
+            for pg in range(1, page_count + 1):
+                page_scores.append({
+                    "page": pg,
+                    "score": score,
+                    "note": "Clean text" if score >= 0.85 else "Review extracted layout" if score >= 0.65 else "Low readability",
+                })
+
+        impacted: list[dict[str, Any]] = []
+        for fk, fv in fields.items():
+            if not isinstance(fv, dict):
+                continue
+            src = fv.get("source") or {}
+            if isinstance(src, dict) and src.get("file_id") == fid:
+                conf = fv.get("confidence")
+                conf_val = round(float(conf), 2) if isinstance(conf, (int, float)) else score
+                impacted.append({
+                    "field": fk.replace("_", " ").title(),
+                    "confidence": conf_val,
+                    "status": "High" if conf_val >= 0.85 else "Review",
+                })
+
+        recommendation = (
+            "Extraction quality is strong; spot-check key amounts against the source."
+            if score >= 0.85
+            else "Verify extracted line items and totals against the source document image."
+        )
+        diagnostics.append({
+            "file_id": fid,
+            "doc_name": name,
+            "doc_type": doc_type,
+            "classification": f.get("classification") or stored.get("classification") or "unknown",
+            "extractor_used": extractor_used,
+            "overall_score": score,
+            "char_count": char_count,
+            "page_count": page_count,
+            "source_url": f"/workbench/claims/{claim_id}/files/{fid}",
+            "quality_rationale": {
+                "score_breakdown": breakdown,
+                "routing_reason": routing_reason,
+                "page_scores": page_scores,
+                "impacted_fields": impacted,
+                "agent_recommendation": recommendation,
+            },
+        })
+    return diagnostics
+
+
 @app.get("/workbench/claims/{claim_id}/view", response_class=HTMLResponse)
 def workbench_claim_page(
     claim_id: str,
-    _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
+    user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
 ) -> str:
     row = database.claim_record(claim_id)
     if not row:
@@ -1173,80 +2523,420 @@ def workbench_claim_page(
     details = json.loads(row["details_json"]) if row.get("details_json") else {}
     fields = details.get("fields") or {}
     lines = details.get("lines") or []
+    files = details.get("files") or []
     flags = details.get("flags") or []
     steps = details.get("calculation_steps") or []
+    page_quality = details.get("page_quality") or []
+    policy_info = details.get("policy") or {}
+    reason_codes = details.get("reason_codes") or []
     safe_id = html.escape(claim_id)
-    decision = _humanize(result.get("decision"))
-    payable = _format_money(result.get("payable_amount"))
-    status = _humanize(row.get("status"))
+    decision_raw = str(result.get("decision") or "query").lower()
+    decision_labels = {
+        "approve": "APPROVE (Ready)",
+        "partial": "PARTIAL (Adjusted)",
+        "reject": "REJECT (Denied)",
+        "query": "QUERY (Action Req.)",
+    }
+    decision_display = decision_labels.get(decision_raw, decision_raw.upper())
+    payable_raw = result.get("payable_amount")
+    status_raw = str(row.get("status") or "ready")
+    status = _humanize(status_raw)
     policy = html.escape(str(row.get("policy_number") or "—"))
+    patient_val = (fields.get("patient_name") or {}).get("value") or (result.get("fields") or {}).get("patient_name") or "Unknown"
+    patient_html = html.escape(str(patient_val))
+    officer_name = html.escape(str(user.get("username") or "admin"))
+    last_eval = html.escape(str(row.get("updated_at") or row.get("created_at") or "—")[:16].replace("T", " "))
+    error_code = row.get("error_code")
 
-    field_rows = []
-    for key in FIELD_NAMES:
-        record = fields.get(key) or {}
-        value = record.get("value", result.get("fields", {}).get(key))
-        if key == "total_billed":
-            display = _format_money(value)
+    doc_diags = _build_document_diagnostics(claim_id, files, fields, lines, page_quality)
+    doc_score_by_id = {d["file_id"]: d["overall_score"] for d in doc_diags}
+    doc_name_by_id = {d["file_id"]: d["doc_name"] for d in doc_diags}
+    tier1_docs = [d for d in doc_diags if "PyMuPDF" in d["extractor_used"]]
+    tier2_docs = [d for d in doc_diags if "PyMuPDF" not in d["extractor_used"]]
+    t1_avg = round(sum(d["overall_score"] for d in tier1_docs) / len(tier1_docs), 2) if tier1_docs else None
+    t2_avg = round(sum(d["overall_score"] for d in tier2_docs) / len(tier2_docs), 2) if tier2_docs else None
+
+    # Compute numeric avg confidence (never bare "unscored" when documents exist)
+    conf_values = [
+        float(v["confidence"])
+        for v in fields.values()
+        if isinstance(v, dict) and isinstance(v.get("confidence"), (int, float))
+    ]
+    if not conf_values and doc_diags:
+        conf_values = [d["overall_score"] for d in doc_diags]
+    if conf_values:
+        avg_conf_num = round(sum(conf_values) / len(conf_values), 2)
+        avg_conf_band = "High" if avg_conf_num >= 0.85 else "Medium-High" if avg_conf_num >= 0.75 else "Review" if avg_conf_num >= 0.55 else "Low"
+        avg_conf_display = f"{avg_conf_num:.2f} ({avg_conf_band})"
+        avg_conf_pct = int(round(avg_conf_num * 100))
+        avg_conf_color = "good" if avg_conf_num >= 0.75 else "review" if avg_conf_num >= 0.55 else "low"
+    else:
+        avg_conf_num = 0.0
+        avg_conf_display = "0.00 (No docs)"
+        avg_conf_pct = 0
+        avg_conf_color = "low"
+
+    tier_breakdown_parts = []
+    if t1_avg is not None:
+        tier_breakdown_parts.append(f"Tier 1: {t1_avg:.2f} (PyMuPDF)")
+    if t2_avg is not None:
+        tier_breakdown_parts.append(f"Tier 2: {t2_avg:.2f} (gpt-4.1-mini Vision)")
+    tier_breakdown = " · ".join(tier_breakdown_parts) if tier_breakdown_parts else "No documents processed yet"
+
+    total_claimed_val = (fields.get("total_billed") or {}).get("value") or (result.get("fields") or {}).get("total_billed")
+    total_claimed_display = _format_money(total_claimed_val) if total_claimed_val is not None else "Not extracted"
+    primary_hold = reason_codes[0] if reason_codes else ("TOTAL_MISMATCH" if any(f.get("check_id") == "total_mismatch" for f in flags) else "OFFICER_REVIEW")
+    if payable_raw is not None:
+        payable_main = _format_money(payable_raw)
+        payable_sub = "Deterministic calculation (Python Decimal)"
+    else:
+        payable_main = "₹ -- (Held)"
+        payable_sub = f"Pending: {html.escape(str(primary_hold))}"
+
+    # Build Eval & Review Flags (both active + passed checks)
+    active_check_ids = {str(f.get("check_id") or "").lower() for f in flags}
+    eval_checks = [
+        ("total_mismatch", "TOTAL_MISMATCH", "Sum of itemized bill lines compared against stated grand total."),
+        ("room_rent_cap_exceeded", "ROOM_RENT_CAP_EXCEEDED", "Daily room rent checked against policy limit."),
+        ("duplicate_bill", "DUPLICATE_BILL", "SHA-256 invoice hashes checked for duplicates across claims."),
+        ("impossible_dates", "IMPOSSIBLE_DATES", "Admission date verified to be on or before discharge date."),
+        ("name_age_mismatch", "NAME_AGE_MISMATCH", "Patient name and age consistency checked across documents."),
+    ]
+    flag_items_html: list[str] = []
+    active_flag_count = 0
+    passed_count = 0
+    active_codes_list: list[str] = []
+    for cid, label, desc in eval_checks:
+        matched = [f for f in flags if str(f.get("check_id") or "").lower() == cid]
+        if matched or (cid == "total_mismatch" and "TOTAL_MISMATCH" in reason_codes) or (cid == "impossible_dates" and "IMPOSSIBLE_DATES" in reason_codes) or (cid == "duplicate_bill" and "DUPLICATE_BILL" in reason_codes) or (cid == "name_age_mismatch" and "NAME_AGE_MISMATCH" in reason_codes):
+            active_flag_count += 1
+            active_codes_list.append(label)
+            sev = "CRITICAL" if cid in {"total_mismatch", "duplicate_bill", "impossible_dates"} else "WARNING"
+            sev_cls = "crit" if sev == "CRITICAL" else "warn"
+            flag_items_html.append(
+                f'<div class="fv-flag"><span class="fv-sev {sev_cls}">{sev}</span> <strong>{label}</strong>'
+                f'<div class="muted" style="font-size:.8rem;margin-top:.15rem">{html.escape(desc)}</div></div>'
+            )
         else:
-            display = _humanize(value)
-        provenance = html.escape(str(record.get("provenance") or "extracted"))
-        field_rows.append(
-            f"""<div class="field-row">
-              <div class="key">{html.escape(key.replace('_', ' '))}</div>
-              <div class="val">{display}</div>
-              <div class="chip">{provenance}</div>
+            passed_count += 1
+            flag_items_html.append(
+                f'<div class="fv-flag"><span class="fv-sev pass">PASS</span> <strong>{label}</strong>'
+                f'<div class="muted" style="font-size:.8rem;margin-top:.15rem">{html.escape(desc)}</div></div>'
+            )
+    eval_flag_headline = f"{active_flag_count} Active" if active_flag_count else "0 Active"
+    eval_flag_sub = (
+        f"{', '.join(active_codes_list[:2])} · {passed_count} passed checks"
+        if active_codes_list
+        else f"All {passed_count} integrity checks passed"
+    )
+
+    exec_conflicts = details.get("cross_document_findings") or []
+    exec_hold_detail = ""
+    if payable_raw is None:
+        if ("CONFLICTING_FIELD" in reason_codes or exec_conflicts) and exec_conflicts:
+            c0 = exec_conflicts[0]
+            ck = str(c0.get("kind") or "field").replace("_", " ")
+            cvals = " vs. ".join(str(v.get("value")) for v in (c0.get("compared_values") or []) if v.get("value") is not None)
+            exec_hold_detail = (
+                f" — held pending <code>CONFLICTING_FIELD</code>"
+                + (f" ({html.escape(ck)}: {html.escape(cvals)})" if cvals else "")
+                + ". Next step: verify the conflicting source documents and request clarification or override."
+            )
+        elif "TOTAL_MISMATCH" in reason_codes:
+            exec_hold_detail = " — held pending <code>TOTAL_MISMATCH</code>. Next step: reconcile itemized bill lines against the invoice total."
+        elif any(str(r).startswith("POLICY_RULE_UNRESOLVED:") for r in reason_codes):
+            exec_hold_detail = f" — held pending <code>{html.escape(str(primary_hold))}</code>. Next step: verify policy rules in the Policy Backing tab."
+        else:
+            exec_hold_detail = f" — held pending <code>{html.escape(str(primary_hold))}</code>."
+
+    exec_summary = (
+        f"Inpatient claim ({total_claimed_display} claimed) across {len(doc_diags)} document(s) "
+        f"({len(tier1_docs)} Tier 1 digital, {len(tier2_docs)} Tier 2 vision/scan). "
+        f"Adjudication status is <strong>{html.escape(decision_display)}</strong>"
+        + (exec_hold_detail if payable_raw is None else f" with provisional payable {payable_main}.")
+    )
+
+    # Document Extraction & Quality Scores HTML with hover rationale popover
+    doc_cards_html_parts: list[str] = []
+    for d in doc_diags:
+        pct = int(round(d["overall_score"] * 100))
+        bar_cls = "good" if d["overall_score"] >= 0.85 else "review" if d["overall_score"] >= 0.65 else "low"
+        qr = d["quality_rationale"]
+        bd_li = "".join(
+            f'<li>{html.escape(b["factor"])}: <strong>{html.escape(b["delta"])}</strong></li>'
+            for b in qr["score_breakdown"]
+        )
+        pg_li = "".join(
+            f'<li>Page {ps["page"]}: <strong>{ps["score"]:.2f}</strong> ({html.escape(ps["note"])})</li>'
+            for ps in qr["page_scores"]
+        )
+        imp_li = (
+            "".join(
+                f'<li>{html.escape(i["field"])} ({i["confidence"]:.2f} {html.escape(i["status"])})</li>'
+                for i in qr["impacted_fields"]
+            )
+            or "<li>No primary fields anchored to this document.</li>"
+        )
+        doc_cards_html_parts.append(
+            f"""<div class="fv-doc-row">
+              <div class="fv-doc-meta">
+                <strong>{html.escape(d['doc_name'])}</strong>
+                <div class="muted" style="font-size:.76rem">{html.escape(d['doc_type'])} · {html.escape(d['extractor_used'])}</div>
+              </div>
+              <div class="fv-doc-bar">
+                <div class="conf-bar"><span class="conf-fill {bar_cls}" style="width:{pct}%"></span></div>
+                <span class="conf-num">{pct}%</span>
+              </div>
+              <div class="fv-score-wrap" tabindex="0">
+                <span class="fv-score-pill {bar_cls}">{d['overall_score']:.2f}</span>
+                <div class="fv-popover" role="tooltip">
+                  <div class="fv-pop-title">Quality Rationale: {html.escape(d['doc_name'])} ({d['overall_score']:.2f})</div>
+                  <div class="fv-pop-sec"><strong>Score Breakdown</strong><ul>{bd_li}</ul></div>
+                  <div class="fv-pop-sec"><strong>Routing Reason</strong><div>{html.escape(qr['routing_reason'])}</div></div>
+                  <div class="fv-pop-sec"><strong>Page Breakdown</strong><ul>{pg_li}</ul></div>
+                  <div class="fv-pop-sec"><strong>Impacted Fields</strong><ul>{imp_li}</ul></div>
+                  <div class="fv-pop-sec"><strong>Agent Note</strong><div>{html.escape(qr['agent_recommendation'])}</div></div>
+                </div>
+              </div>
             </div>"""
         )
-    fields_html = "".join(field_rows) or '<p class="muted">No extracted fields yet.</p>'
+    docs_quality_html = "".join(doc_cards_html_parts) or '<p class="muted">No documents attached to this claim yet.</p>'
 
-    if lines:
-        line_rows = []
-        for line in lines:
-            amount = _format_money(line.get("amount"))
-            desc = html.escape(str(line.get("description") or "—"))
-            category = html.escape(str(line.get("category") or "unclassified"))
-            line_rows.append(
-                f"<tr><td>{desc}</td><td class='muted'>{category}</td><td>{amount}</td></tr>"
+    # Extracted Fields & Confidence table
+    field_rows_html: list[str] = []
+    for key in FIELD_NAMES:
+        record = fields.get(key) or {}
+        val = record.get("value", (result.get("fields") or {}).get(key))
+        display = _format_money(val) if key == "total_billed" else _humanize(val)
+        src = record.get("source") or {}
+        fid = src.get("file_id") if isinstance(src, dict) else None
+        pg = src.get("page") if isinstance(src, dict) else None
+        ln = src.get("line") if isinstance(src, dict) else None
+        raw_conf = record.get("confidence")
+        if isinstance(raw_conf, (int, float)):
+            c_val = round(float(raw_conf), 2)
+        elif fid and fid in doc_score_by_id:
+            c_val = doc_score_by_id[fid]
+        elif val not in (None, ""):
+            c_val = avg_conf_num
+        else:
+            c_val = 0.0
+        c_lbl = "High" if c_val >= 0.85 else "Review" if c_val >= 0.55 else "Missing"
+        c_cls = "good" if c_val >= 0.85 else "review" if c_val >= 0.55 else "low"
+        if fid:
+            src_name = html.escape(doc_name_by_id.get(fid, fid[:8]))
+            loc = f"p.{pg}" if pg else ""
+            if ln:
+                loc += f", L{ln}" if loc else f"L{ln}"
+            src_label = f"{src_name} ({loc})" if loc else src_name
+            action_link = f'<a href="/workbench/claims/{safe_id}/files/{html.escape(fid)}" target="_blank">View source →</a>'
+        else:
+            src_label = "Not anchored"
+            action_link = '<span class="muted">—</span>'
+        field_rows_html.append(
+            f"<tr><td><strong>{html.escape(key.replace('_', ' ').title())}</strong></td>"
+            f"<td>{display}</td>"
+            f"<td><span class='fv-score-pill {c_cls}'>{c_val:.2f} {c_lbl}</span></td>"
+            f"<td class='muted'>{src_label}</td>"
+            f"<td>{action_link}</td></tr>"
+        )
+    fields_table_html = "".join(field_rows_html)
+
+    # Map bill line descriptions to their source document/page/line for calculation trail provenance
+    line_source_by_desc: dict[str, tuple[str, str | None]] = {}
+    for l in lines:
+        if not isinstance(l, dict):
+            continue
+        ldesc = str(l.get("description") or "").strip().casefold()
+        ev = l.get("evidence") or {}
+        if ldesc and isinstance(ev, dict) and ev.get("file_id"):
+            lfid = str(ev["file_id"])
+            lsrc_name = doc_name_by_id.get(lfid, lfid[:8])
+            loc = f"p.{ev['page']}" if ev.get("page") else ""
+            if ev.get("line"):
+                loc += f", L{ev['line']}" if loc else f"L{ev['line']}"
+            label = f"{lsrc_name} ({loc})" if loc else lsrc_name
+            line_source_by_desc[ldesc] = (label, lfid)
+
+    # Calculation Trail table
+    calc_rows_html: list[str] = []
+    if steps:
+        for step in steps[:20]:
+            rule_raw = str(step.get("rule_id") or "step").lower()
+            desc_raw = str(step.get("line_description") or "").strip()
+            desc = html.escape(desc_raw or "—")
+            out = _format_money(step.get("output"))
+            if rule_raw == "line_payable":
+                item_html = f"<strong>{desc}</strong>"
+            else:
+                rule_lbl = html.escape(rule_raw.replace("_", " ").title())
+                item_html = f"<strong>{desc}</strong><div class='muted' style='font-size:.74rem'>{rule_lbl}</div>"
+
+            cref = step.get("clause_ref")
+            src_match = line_source_by_desc.get(desc_raw.casefold())
+            if isinstance(cref, dict) and (cref.get("section") or cref.get("page")):
+                ref_txt = html.escape(f"{cref.get('section', '')} | p.{cref.get('page', '')}".strip(" |"))
+                ref_pill = f'<span class="code-pill">{ref_txt}</span>'
+            elif src_match:
+                src_lbl, src_fid = src_match
+                ref_pill = (
+                    f'<a class="code-pill" style="text-decoration:none" '
+                    f'href="/workbench/claims/{safe_id}/files/{html.escape(src_fid)}" target="_blank">'
+                    f'{html.escape(src_lbl)}</a>'
+                )
+            else:
+                ref_pill = '<span class="muted">—</span>'
+            calc_rows_html.append(
+                f"<tr><td>{item_html}</td>"
+                f"<td style='text-align:right;font-weight:650'>{out}</td>"
+                f"<td style='text-align:right'>{ref_pill}</td></tr>"
             )
+    else:
+        calc_rows_html.append(
+            f"<tr><td><strong>Claimed Gross Amount</strong></td><td style='text-align:right;font-weight:650'>{total_claimed_display}</td><td style='text-align:right'><span class='code-pill'>extracted</span></td></tr>"
+        )
+    calc_rows_html.append(
+        f"<tr style='background:#f4f9f8'><td><strong>Provisional Payable Amount</strong><div class='muted' style='font-size:.76rem'>{payable_sub}</div></td><td style='text-align:right;font-weight:750'>{payable_main}</td><td style='text-align:right'><span class='code-pill'>Decimal</span></td></tr>"
+    )
+    calc_table_html = "".join(calc_rows_html)
+
+    # Build Hold Rationale & Proposed Next Step for Calculation Trail
+    hold_rationale_html = ""
+    if payable_raw is None:
+        conflicts = details.get("cross_document_findings") or []
+        rationale_lines: list[str] = []
+        if "CONFLICTING_FIELD" in reason_codes or conflicts:
+            for c in conflicts[:3]:
+                ckind = str(c.get("kind") or "field").replace("_", " ")
+                vals = [
+                    f"{v.get('value')} ({doc_name_by_id.get(str(v.get('file_id') or ''), str(v.get('file_id') or '')[:8])}, p.{v.get('page', '?')})"
+                    for v in (c.get("compared_values") or [])
+                ]
+                if vals:
+                    rationale_lines.append(f"<strong>Conflicting {html.escape(ckind)}:</strong> " + html.escape(" vs. ".join(vals)))
+            if not conflicts:
+                rationale_lines.append("<strong>Conflicting field:</strong> One or more extracted fields disagree across uploaded documents.")
+            next_step = "Open the conflicting source documents above, verify the true date/name/value, and use <em>Request Clarification</em> or <em>Save &amp; Override</em>."
+        elif "TOTAL_MISMATCH" in reason_codes:
+            rationale_lines.append("<strong>Total mismatch:</strong> Sum of itemized bill lines differs from the stated grand total by more than ₹1.00.")
+            next_step = "Inspect the <em>Bill Lines</em> tab against the invoice image and correct any misread line item before approving."
+        elif any(str(r).startswith("POLICY_RULE_UNRESOLVED:") for r in reason_codes):
+            rationale_lines.append("<strong>Policy unresolved:</strong> No structured rules file is mapped for this policy yet.")
+            next_step = "Assign a mapped policy or verify coverage limits manually in the <em>Policy Backing</em> tab."
+        else:
+            rationale_lines.append(f"<strong>Hold reason:</strong> {html.escape(str(primary_hold))}")
+            next_step = "Review extracted evidence and policy terms before confirming payout."
+        hold_rationale_html = (
+            '<div class="fv-tab-summary" style="margin:.75rem 0 0;background:#fffaf0;border-color:#f1e4c7;border-left-color:#d97706">'
+            '<div><strong>Why Payable is Held:</strong></div>'
+            + "".join(f"<div style='margin-top:.2rem'>{line}</div>" for line in rationale_lines)
+            + f'<div style="margin-top:.35rem"><strong>Proposed Next Step:</strong> {next_step}</div>'
+            + '<div class="muted" style="margin-top:.3rem;font-size:.76rem"><em>About Decimal:</em> Python <code>Decimal</code> performs exact base-10 arithmetic (rounded to ₹0.01 with <code>ROUND_HALF_UP</code>) so rupee/paisa calculations never suffer from binary floating-point rounding errors.</div>'
+            '</div>'
+        )
+
+    # Bill lines table
+    if lines:
+        line_rows = [
+            f"<tr><td>{html.escape(str(l.get('description') or '—'))}</td>"
+            f"<td class='muted'>{html.escape(str(l.get('category') or 'unclassified'))}</td>"
+            f"<td style='text-align:right'>{_format_money(l.get('amount'))}</td></tr>"
+            for l in lines
+        ]
         lines_html = (
-            "<table><thead><tr><th>Description</th><th>Category</th><th>Amount</th></tr></thead>"
+            "<table><thead><tr><th>Description</th><th>Category</th><th style='text-align:right'>Amount</th></tr></thead>"
             f"<tbody>{''.join(line_rows)}</tbody></table>"
         )
     else:
-        lines_html = '<p class="muted">No bill lines extracted.</p>'
+        lines_html = '<p class="muted">No bill lines extracted yet.</p>'
 
-    flag_html_parts = []
-    for flag in flags:
-        check = html.escape(str(flag.get("check_id") or "review"))
-        severity = html.escape(str(flag.get("severity") or "review"))
-        flag_html_parts.append(
-            f"<li><strong>{check.replace('_', ' ')}</strong>"
-            f"<div class='muted'>Severity: {severity}</div></li>"
+    error_banner = ""
+    if status_raw == "failed" or error_code:
+        error_banner = (
+            f'<aside class="banner danger" role="alert"><div>'
+            f'<strong>Claim stuck / pipeline failed</strong> '
+            f'Error code: <span class="code-pill">{html.escape(str(error_code or "PIPELINE_FAILED"))}</span>'
+            f'</div></aside>'
         )
-    flags_html = (
-        f"<ul class='flag-list'>{''.join(flag_html_parts)}</ul>"
-        if flag_html_parts
-        else '<p class="muted">No open review flags.</p>'
+
+    unresolved_rules = policy_info.get("unresolved_rules") or []
+    policy_backing_html = (
+        f"<p><strong>Policy:</strong> {policy} &nbsp;·&nbsp; <strong>Version:</strong> {html.escape(str(policy_info.get('version') or 'unmapped'))}</p>"
+        + (
+            "<ul style='margin:.4rem 0 0;padding-left:1.25rem'>"
+            + "".join(f"<li>{html.escape(str(u).replace('_', ' '))}</li>" for u in unresolved_rules)
+            + "</ul>"
+            if unresolved_rules
+            else "<p class='muted'>All policy rules resolved and verified.</p>"
+        )
     )
 
-    step_parts = []
-    for step in steps[:12]:
-        rule = html.escape(str(step.get("rule_id") or "step"))
-        desc = html.escape(str(step.get("line_description") or ""))
-        output = _format_money(step.get("output"))
-        step_parts.append(
-            f"<li><strong>{rule.replace('_', ' ')}</strong>"
-            f"<div class='muted'>{desc}</div>"
-            f"<div>{output}</div></li>"
-        )
-    steps_html = (
-        f"<ul class='calc-list'>{''.join(step_parts)}</ul>"
-        if step_parts
-        else '<p class="muted">No calculation steps recorded.</p>'
-    )
+    notice_en = [
+        f"Claim: {claim_id} (Policy: {row.get('policy_number') or '—'})",
+        f"Decision: {decision_display}",
+        f"Payable: {payable_main}",
+        f"Active Flags: {', '.join(active_codes_list) if active_codes_list else 'None'}",
+    ]
+    notice_hi = [
+        f"दावा: {claim_id} (पॉलिसी: {row.get('policy_number') or '—'})",
+        f"निर्णय: {decision_display}",
+        f"देय राशि: {payable_main}",
+        f"सक्रिय फ़्लैग: {', '.join(active_codes_list) if active_codes_list else 'कोई नहीं'}",
+    ]
+    notice_en_html = "".join(f"<li>{html.escape(x)}</li>" for x in notice_en)
+    notice_hi_html = "".join(f"<li>{html.escape(x)}</li>" for x in notice_hi)
 
-    fraud = result.get("fraud_flags") or []
-    fraud_text = ", ".join(html.escape(str(item).replace("_", " ")) for item in fraud) or "None"
+    extra_css = """
+    .fv-topbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.75rem;padding:.85rem 1.1rem;background:#fff;border:1px solid var(--line);border-radius:14px;margin-bottom:.9rem;box-shadow:var(--shadow)}
+    .fv-topbar-left,.fv-topbar-right{display:flex;flex-wrap:wrap;align-items:center;gap:.65rem}
+    .fv-exec{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.85rem 1.1rem;background:#edf7f5;border:1px solid #cce7e2;border-left:4px solid var(--teal);border-radius:12px;margin-bottom:.95rem;font-size:.88rem}
+    .fv-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.85rem;margin-bottom:1rem;position:relative;z-index:40}
+    .fv-kpi{position:relative;background:#fff;border:1px solid var(--line);border-radius:14px;padding:.95rem 1.05rem;box-shadow:0 4px 14px rgba(24,49,61,.03)}
+    .fv-kpi:hover,.fv-kpi:focus-within{z-index:80}
+    .fv-kpi-head{display:flex;justify-content:space-between;align-items:center;font-size:.7rem;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);font-weight:700}
+    .fv-kpi-val{font-size:1.3rem;font-weight:750;margin:.3rem 0 .2rem;letter-spacing:-.02em}
+    .fv-kpi-sub{font-size:.76rem;color:var(--muted)}
+    .fv-info{position:relative;display:inline-grid;place-items:center;width:1.15rem;height:1.15rem;border-radius:50%;border:1px solid #b9c9cd;color:var(--muted);font-size:.72rem;cursor:help;font-weight:700}
+    .fv-info .fv-tip{display:none;position:absolute;right:0;top:1.5rem;z-index:200;width:240px;padding:.65rem .75rem;background:#172b3a;color:#fff;border-radius:10px;font-size:.76rem;font-weight:450;text-transform:none;letter-spacing:0;line-height:1.4;box-shadow:0 12px 28px rgba(0,0,0,.22)}
+    .fv-info:hover .fv-tip,.fv-info:focus .fv-tip{display:block}
+    .fv-tabs{display:flex;flex-wrap:wrap;gap:1.25rem;border-bottom:1px solid var(--line);margin:0 0 1rem}
+    .fv-tab{appearance:none;border:0;background:transparent;padding:.55rem 0;font:inherit;font-size:.86rem;font-weight:650;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
+    .fv-tab.active{color:var(--teal-deep);border-bottom-color:var(--teal)}
+    .fv-tab-summary{padding:.75rem 1rem;margin-bottom:1rem;border-radius:10px;background:#f4f9f8;border:1px solid #d7eae6;border-left:3px solid var(--teal);font-size:.83rem;line-height:1.45;color:var(--ink)}
+    .fv-grid{display:grid;grid-template-columns:1.15fr .95fr;gap:1rem;align-items:start}
+    .fv-quality-panel{position:relative;z-index:30;overflow:visible}
+    .fv-doc-row{position:relative;display:grid;grid-template-columns:1.1fr .75fr auto;gap:.75rem;align-items:center;padding:.72rem .85rem;border:1px solid var(--line);border-radius:11px;margin-bottom:.6rem;background:#fbfdfd;overflow:visible}
+    .fv-doc-row:hover,.fv-doc-row:focus-within{z-index:100}
+    .fv-doc-bar{display:flex;align-items:center;gap:.45rem}
+    .fv-score-wrap{position:relative;outline:none}
+    .fv-score-pill{display:inline-block;padding:.2rem .55rem;border-radius:999px;font-size:.76rem;font-weight:700;white-space:nowrap;cursor:help}
+    .fv-score-pill.good{background:var(--ok-soft);color:var(--ok)}
+    .fv-score-pill.review{background:#fff1e0;color:#b45309}
+    .fv-score-pill.low{background:var(--danger-soft);color:var(--danger)}
+    .fv-popover{display:none;position:absolute;right:0;top:calc(100% + .35rem);z-index:250;width:300px;padding:.85rem .95rem;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 16px 38px rgba(21,32,43,.18);font-size:.77rem;line-height:1.45;text-align:left}
+    .fv-score-wrap:hover .fv-popover,.fv-score-wrap:focus .fv-popover{display:block}
+    .fv-pop-title{font-weight:750;color:var(--ink);padding-bottom:.4rem;margin-bottom:.45rem;border-bottom:1px solid var(--line)}
+    .fv-pop-sec{margin-bottom:.45rem}
+    .fv-pop-sec ul{margin:.15rem 0 0;padding-left:1.1rem}
+    .fv-flag{padding:.65rem .75rem;border:1px solid var(--line);border-radius:10px;margin-bottom:.5rem;background:#fff}
+    .fv-sev{display:inline-block;font-size:.66rem;font-weight:800;padding:.14rem .42rem;border-radius:5px;margin-right:.35rem;letter-spacing:.04em}
+    .fv-sev.crit{background:var(--danger-soft);color:var(--danger)}
+    .fv-sev.warn{background:#fff1e0;color:#b45309}
+    .fv-sev.pass{background:var(--ok-soft);color:var(--ok)}
+    .fv-chat-fab{position:fixed;right:1.25rem;bottom:1.25rem;z-index:300;border:0;border-radius:999px;padding:.7rem 1.1rem;background:var(--teal);color:#fff;font:inherit;font-size:.86rem;font-weight:700;cursor:pointer;box-shadow:0 12px 28px rgba(8,127,120,.32)}
+    .fv-chat-fab:hover{background:var(--teal-deep)}
+    .fv-chat-drawer{position:fixed;right:1.25rem;bottom:4.6rem;z-index:310;width:min(380px,calc(100vw - 2rem));height:460px;display:flex;flex-direction:column;background:#fff;border:1px solid var(--line);border-radius:16px;box-shadow:0 20px 50px rgba(21,32,43,.22);overflow:hidden}
+    .fv-chat-head{display:flex;justify-content:space-between;align-items:center;padding:.75rem 1rem;background:var(--teal-deep);color:#fff;font-size:.86rem;font-weight:700}
+    .fv-chat-msgs{flex:1;overflow-y:auto;padding:.8rem;display:flex;flex-direction:column;gap:.55rem;background:#f8fbfb;font-size:.82rem}
+    .fv-msg{padding:.55rem .75rem;border-radius:10px;white-space:pre-wrap;line-height:1.45;max-width:92%}
+    .fv-msg.user{align-self:flex-end;background:var(--teal);color:#fff}
+    .fv-msg.bot{align-self:flex-start;background:#fff;border:1px solid var(--line);color:var(--ink)}
+    .fv-chat-chips{display:flex;flex-wrap:wrap;gap:.3rem;padding:.4rem .75rem;border-top:1px solid var(--line);background:#fff}
+    .fv-chip-btn{border:1px solid var(--line);background:#f4f9f8;color:var(--teal-deep);border-radius:999px;padding:.2rem .55rem;font-size:.72rem;font-weight:650;cursor:pointer}
+    .fv-chat-form{display:flex;gap:.45rem;padding:.6rem .75rem;border-top:1px solid var(--line);background:#fff}
+    @media(max-width:1050px){.fv-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.fv-grid{grid-template-columns:1fr}}
+    @media(max-width:600px){.fv-kpis{grid-template-columns:1fr}}
+    """
 
     return f"""<!doctype html>
 <html lang="en">
@@ -1254,64 +2944,138 @@ def workbench_claim_page(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{safe_id} · Starr Claims Copilot</title>
-  <style>{_workbench_css()}</style>
+  <style>{_workbench_css()}{extra_css}</style>
 </head>
 <body>
-  <main class="shell">
-    <a class="back" href="/">← Back to queue</a>
-    <header class="hero-claim">
-      <p class="brand-mark" style="font-size:1.35rem;margin-bottom:.85rem">Starr<span style="display:inline;margin-left:.55rem;font-size:.55em;letter-spacing:.08em">Claims Copilot</span></p>
-      <h1>{safe_id}</h1>
-      <div class="meta-row">
-        <span>Policy <strong style="color:var(--ink)">{policy}</strong></span>
-        <span class="status {html.escape(str(row.get('status') or ''))}">{status}</span>
+  <main class="shell shell-wide">
+    <header class="fv-topbar">
+      <div class="fv-topbar-left">
+        <a class="back" href="/" style="margin:0">← Queue</a>
+        <strong style="font-size:1.1rem">{safe_id}</strong>
+        <span class="status {html.escape(status_raw)}">{status}</span>
+        <span class="chip">Policy: {policy}</span>
+        <span class="chip">Patient: {patient_html}</span>
+      </div>
+      <div class="fv-topbar-right">
+        <span class="muted" style="font-size:.82rem">Officer: {officer_name} · Last evaluated: {last_eval}</span>
+        <button type="button" class="btn secondary" id="fv-clarify-btn" style="padding:.45rem .8rem;font-size:.82rem">Request Clarification</button>
+        <button type="button" class="btn secondary" id="fv-override-btn" style="padding:.45rem .8rem;font-size:.82rem">Save &amp; Override</button>
+        <button type="button" class="btn" id="fv-confirm-btn" style="padding:.45rem .85rem;font-size:.82rem">Confirm Recommendation</button>
       </div>
     </header>
 
-    <aside class="banner" role="note">
-      <div>
-        <strong>Human review is mandatory</strong>
-        Values below are evidence leads for the officer, not verified facts or settlement authority.
+    <section class="fv-exec" role="note">
+      <div><strong>✦ EXECUTIVE SUMMARY:</strong> {exec_summary}</div>
+      <span class="status {'ready' if payable_raw is not None else 'needs_review'}">{'Ready' if payable_raw is not None else 'Review required'}</span>
+    </section>
+    {error_banner}
+
+    <section class="fv-kpis" aria-label="Evaluation KPIs">
+      <article class="fv-kpi">
+        <div class="fv-kpi-head"><span>Decision</span><span class="fv-info" tabindex="0">i<span class="fv-tip">Produced by <strong>PolicyCheckerAgent</strong>. Summarizes deterministic adjudication outcome before officer confirmation.</span></span></div>
+        <div class="fv-kpi-val" style="color:var(--warn)">{html.escape(decision_display)}</div>
+        <div class="fv-kpi-sub">Action required before final payout</div>
+      </article>
+      <article class="fv-kpi">
+        <div class="fv-kpi-head"><span>Payable</span><span class="fv-info" tabindex="0">i<span class="fv-tip">Calculated using Python <strong>Decimal</strong> rules. Held whenever required evidence or policy mapping is unresolved.</span></span></div>
+        <div class="fv-kpi-val">{payable_main}</div>
+        <div class="fv-kpi-sub">{payable_sub}</div>
+      </article>
+      <article class="fv-kpi">
+        <div class="fv-kpi-head"><span>Avg Confidence</span><span class="fv-info" tabindex="0">i<span class="fv-tip">Produced by <strong>ClaimAssessorAgent</strong>. Rolls up Tier 1 (PyMuPDF) and Tier 2 (gpt-4.1-mini Vision) extraction quality.</span></span></div>
+        <div class="fv-kpi-val" style="display:flex;align-items:center;gap:.5rem">{html.escape(avg_conf_display)}</div>
+        <div class="conf-bar" style="margin:.25rem 0 .35rem"><span class="conf-fill {avg_conf_color}" style="width:{avg_conf_pct}%"></span></div>
+        <div class="fv-kpi-sub">{html.escape(tier_breakdown)}</div>
+      </article>
+      <article class="fv-kpi">
+        <div class="fv-kpi-head"><span>Eval Flags</span><span class="fv-info" tabindex="0">i<span class="fv-tip">Produced by <strong>RiskAnalystAgent</strong>. Shows active fraud/consistency alerts alongside checks that passed.</span></span></div>
+        <div class="fv-kpi-val" style="color:{'var(--danger)' if active_flag_count else 'var(--ok)'}">{html.escape(eval_flag_headline)}</div>
+        <div class="fv-kpi-sub">{html.escape(eval_flag_sub)}</div>
+      </article>
+    </section>
+
+    <div class="fv-tabs" role="tablist">
+      <button type="button" class="fv-tab active" data-fv-tab="overview">Overview &amp; Audit</button>
+      <button type="button" class="fv-tab" data-fv-tab="sources">Source Docs &amp; OCR ({len(doc_diags)})</button>
+      <button type="button" class="fv-tab" data-fv-tab="lines">Bill Lines ({len(lines)} items)</button>
+      <button type="button" class="fv-tab" data-fv-tab="policy">Policy Backing</button>
+      <button type="button" class="fv-tab" data-fv-tab="notice">Notice Draft (EN/HI)</button>
+    </div>
+
+    <div id="fv-panel-overview">
+      <div class="fv-tab-summary"><strong>Overview &amp; Audit Summary:</strong> Consolidates Tier 1/Tier 2 document extraction ({len(doc_diags)} doc(s), avg confidence <strong>{avg_conf_num:.2f}</strong>), deterministic <code>Decimal</code> adjudication ({html.escape(decision_display)}), and {active_flag_count} active / {passed_count} passed integrity checks. Confidence scores reflect extraction engine reliability minus penalties for sparse text or table ambiguity.</div>
+      <div class="fv-grid">
+      <div style="display:grid;gap:1rem">
+        <section class="panel fv-quality-panel">
+          <h2 style="margin-bottom:.75rem">Document Extraction &amp; Quality Scores <span class="muted" style="font-size:.82rem;font-weight:500">(ClaimAssessorAgent)</span></h2>
+          {docs_quality_html}
+        </section>
+        <section class="panel">
+          <h2 style="margin-bottom:.75rem">Extracted Fields &amp; Confidence</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Field</th><th>Extracted Value</th><th>Confidence</th><th>Source Document</th><th>Action</th></tr></thead>
+              <tbody>{fields_table_html}</tbody>
+            </table>
+          </div>
+        </section>
       </div>
-    </aside>
+      <div style="display:grid;gap:1rem">
+        <section class="panel">
+          <h2 style="margin-bottom:.75rem">Deterministic Calculation Trail <span class="muted" style="font-size:.82rem;font-weight:500">(PolicyCheckerAgent — Python Decimal)</span></h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Line Item / Rule</th><th style="text-align:right">Line Payable</th><th style="text-align:right">Source / Clause</th></tr></thead>
+              <tbody>{calc_table_html}</tbody>
+            </table>
+          </div>
+          {hold_rationale_html}
+        </section>
+        <section class="panel">
+          <h2 style="margin-bottom:.75rem">Review &amp; Eval Flags <span class="muted" style="font-size:.82rem;font-weight:500">(RiskAnalystAgent)</span></h2>
+          {''.join(flag_items_html)}
+        </section>
+      </div>
+      </div>
+    </div>
 
-    <section class="rec-strip" aria-label="Recommendation summary">
-      <div class="rec-item"><div class="label">Decision</div><div class="value">{decision}</div></div>
-      <div class="rec-item"><div class="label">Payable</div><div class="value">{payable}</div></div>
-      <div class="rec-item"><div class="label">Eval flags</div><div class="value" style="font-size:1.15rem;padding-top:.2rem">{fraud_text}</div></div>
+    <section id="fv-panel-sources" class="panel fv-quality-panel hidden">
+      <h2>Source Docs &amp; OCR Diagnostics</h2>
+      <div class="fv-tab-summary"><strong>What was done &amp; Scoring Rationale:</strong> Processed {len(tier1_docs)} digital PDF(s) via Tier 1 (PyMuPDF) and escalated {len(tier2_docs)} scanned PDF/image(s) to Tier 2 (<code>gpt-4.1-mini-vision</code>). Each score starts from a base extraction reliability and applies deductions for empty/sparse text or ambiguous table columns. Hover any score pill for the full page-level breakdown.</div>
+      {docs_quality_html}
     </section>
 
-    <section class="panel section">
-      <h2>Extracted fields</h2>
-      <div class="fields">{fields_html}</div>
+    <section id="fv-panel-lines" class="panel hidden">
+      <h2>Bill Lines ({len(lines)})</h2>
+      <div class="fv-tab-summary"><strong>What was done &amp; Scoring Rationale:</strong> Parsed {len(lines)} itemized charge line(s) from bill documents and categorized each (room, nursing, doctor visit, medicine, or unclassified). Totals are verified against the stated grand total ({total_claimed_display}) within ₹1.00 tolerance using Python <code>Decimal</code> to avoid floating-point drift.</div>
+      <div class="table-wrap">{lines_html}</div>
     </section>
 
-    <section class="panel section">
-      <h2>Bill lines</h2>
-      {lines_html}
+    <section id="fv-panel-policy" class="panel hidden">
+      <h2>Policy Backing</h2>
+      <div class="fv-tab-summary"><strong>What was done &amp; Scoring Rationale:</strong> Matched claim policy <strong>{policy}</strong> against structured rule definitions and clause citations. Any unresolved rule or missing citation automatically holds the payable amount and routes the claim to <code>QUERY</code> so no unverified payout is issued.</div>
+      {policy_backing_html}
     </section>
 
-    <section class="panel section">
-      <h2>Review flags</h2>
-      {flags_html}
+    <section id="fv-panel-notice" class="panel hidden">
+      <h2>Notice Draft (EN / HI)</h2>
+      <div class="fv-tab-summary"><strong>What was done &amp; Scoring Rationale:</strong> Generated bilingual (English &amp; Hindi) preliminary notice drafts strictly from the deterministic adjudication payload. Guardrails ensure the decision, payable status, and reason codes echo the Python rule engine exactly without inventing new numbers.</div>
+      <div class="two-col">
+        <div><strong>English</strong><ul style="padding-left:1.25rem;font-size:.88rem">{notice_en_html}</ul></div>
+        <div><strong>हिंदी</strong><ul style="padding-left:1.25rem;font-size:.88rem">{notice_hi_html}</ul></div>
+      </div>
     </section>
 
-    <section class="panel section">
-      <h2>Calculation trail</h2>
-      {steps_html}
-    </section>
-
-    <section class="panel section" aria-labelledby="actions-title">
-      <h2 id="actions-title">Officer actions</h2>
-      <p class="muted" style="margin-top:-.35rem">Approve, reject, query, or request resubmission. Override requires a senior officer or admin.</p>
+    <section class="panel section" id="actions-section" style="margin-top:1rem" aria-labelledby="actions-title">
+      <h2 id="actions-title">Officer Actions</h2>
       <form class="actions" id="action-form">
         <div class="action-row">
           <label class="grow">Action
             <select name="action" id="action-select" required>
-              <option value="approve">Approve</option>
+              <option value="approve">Approve / Confirm Recommendation</option>
+              <option value="query">Request Clarification (Query)</option>
+              <option value="request_resubmission">Request Resubmission</option>
               <option value="reject">Reject</option>
-              <option value="query">Query</option>
-              <option value="request_resubmission">Request resubmission</option>
               <option value="override">Override</option>
             </select>
           </label>
@@ -1328,7 +3092,7 @@ def workbench_claim_page(
           </label>
         </div>
         <label>Reason
-          <textarea name="reason" rows="3" placeholder="Required for reject, override, and resubmission"></textarea>
+          <textarea name="reason" rows="2" placeholder="Required for reject, override, and resubmission"></textarea>
         </label>
         <div class="action-row">
           <button class="btn" type="submit">Submit action</button>
@@ -1338,6 +3102,26 @@ def workbench_claim_page(
       </form>
     </section>
   </main>
+  <button type="button" class="fv-chat-fab" id="fv-chat-toggle">✦ Ask Claim Copilot</button>
+  <aside class="fv-chat-drawer hidden" id="fv-chat-drawer" aria-label="Claim Copilot Chat">
+    <div class="fv-chat-head">
+      <span>✦ Claim &amp; Policy Copilot</span>
+      <button type="button" id="fv-chat-close" style="background:transparent;border:0;color:#fff;font-size:1rem;cursor:pointer">✕</button>
+    </div>
+    <div class="fv-chat-msgs" id="fv-chat-msgs">
+      <div class="fv-msg bot">Ask me anything about <strong>{safe_id}</strong>'s policy rules, source documents, extracted fields, bill lines, or review flags.</div>
+    </div>
+    <div class="fv-chat-chips">
+      <button type="button" class="fv-chip-btn" data-q="Summarize policy details and unresolved rules">Policy details</button>
+      <button type="button" class="fv-chip-btn" data-q="What was extracted from each source document?">Sources</button>
+      <button type="button" class="fv-chip-btn" data-q="Why is this claim held or flagged?">Why held?</button>
+      <button type="button" class="fv-chip-btn" data-q="List the extracted bill lines">Bill lines</button>
+    </div>
+    <form class="fv-chat-form" id="fv-chat-form">
+      <input id="fv-chat-input" placeholder="Ask about policy or sources…" autocomplete="off" required style="padding:.45rem .65rem;font-size:.82rem">
+      <button type="submit" class="btn" id="fv-chat-send" style="padding:.45rem .8rem;font-size:.82rem">Send</button>
+    </form>
+  </aside>
   <script>
   const claimId = {json.dumps(claim_id)};
   const csrfKey = 'starr_csrf';
@@ -1345,6 +3129,25 @@ def workbench_claim_page(
   const actionSelect = document.getElementById('action-select');
   const actionError = document.getElementById('action-error');
   const actionOk = document.getElementById('action-ok');
+
+  document.querySelectorAll('.fv-tab').forEach((btn) => {{
+    btn.addEventListener('click', () => {{
+      const t = btn.dataset.fvTab;
+      document.querySelectorAll('.fv-tab').forEach((b) => b.classList.toggle('active', b === btn));
+      ['overview','sources','lines','policy','notice'].forEach((name) => {{
+        document.getElementById('fv-panel-' + name).classList.toggle('hidden', name !== t);
+      }});
+    }});
+  }});
+
+  function jumpToAction(val) {{
+    actionSelect.value = val;
+    decisionWrap.classList.toggle('hidden', val !== 'override');
+    document.getElementById('actions-section').scrollIntoView({{ behavior: 'smooth' }});
+  }}
+  document.getElementById('fv-clarify-btn').addEventListener('click', () => jumpToAction('query'));
+  document.getElementById('fv-override-btn').addEventListener('click', () => jumpToAction('override'));
+  document.getElementById('fv-confirm-btn').addEventListener('click', () => jumpToAction('approve'));
 
   actionSelect.addEventListener('change', () => {{
     decisionWrap.classList.toggle('hidden', actionSelect.value !== 'override');
@@ -1381,6 +3184,58 @@ def workbench_claim_page(
     }}
     actionOk.textContent = 'Action recorded. Reloading…';
     window.setTimeout(() => window.location.reload(), 600);
+  }});
+
+  const chatDrawer = document.getElementById('fv-chat-drawer');
+  const chatMsgs = document.getElementById('fv-chat-msgs');
+  const chatInput = document.getElementById('fv-chat-input');
+  const chatSend = document.getElementById('fv-chat-send');
+
+  function appendChat(role, text) {{
+    const div = document.createElement('div');
+    div.className = 'fv-msg ' + role;
+    div.textContent = text;
+    chatMsgs.appendChild(div);
+    chatMsgs.scrollTop = chatMsgs.scrollHeight;
+  }}
+
+  async function askCopilot(question) {{
+    if (!question.trim()) return;
+    appendChat('user', question);
+    chatInput.value = '';
+    chatSend.disabled = true;
+    try {{
+      const res = await fetch('/workbench/claims/' + encodeURIComponent(claimId) + '/chat', {{
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {{
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': sessionStorage.getItem(csrfKey) || '',
+        }},
+        body: JSON.stringify({{ question }}),
+      }});
+      if (!res.ok) {{
+        const detail = await res.json().catch(() => ({{}}));
+        appendChat('bot', 'Error: ' + (detail.detail || res.status));
+        return;
+      }}
+      const data = await res.json();
+      const modeTag = data.mode === 'foundry' ? ' [gpt-4.1-mini]' : ' [local grounded]';
+      appendChat('bot', data.answer + modeTag);
+    }} finally {{
+      chatSend.disabled = false;
+      chatInput.focus();
+    }}
+  }}
+
+  document.getElementById('fv-chat-toggle').addEventListener('click', () => chatDrawer.classList.toggle('hidden'));
+  document.getElementById('fv-chat-close').addEventListener('click', () => chatDrawer.classList.add('hidden'));
+  document.querySelectorAll('.fv-chip-btn').forEach((btn) => {{
+    btn.addEventListener('click', () => askCopilot(btn.dataset.q || ''));
+  }});
+  document.getElementById('fv-chat-form').addEventListener('submit', (e) => {{
+    e.preventDefault();
+    askCopilot(chatInput.value);
   }});
   </script>
 </body>

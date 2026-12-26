@@ -80,6 +80,18 @@ class PolicyRules:
         if any(not isinstance(rule, WaitingPeriod) for rule in self.waiting_periods.values()):
             raise TypeError("waiting periods must include a cited WaitingPeriod")
 
+    @property
+    def citations(self) -> tuple[ClauseRef, ...]:
+        refs = [
+            self.coverage_clause,
+            self.room_rent_clause,
+            self.copay_clause,
+            *self.exclusions.values(),
+            *(ref for _cap, ref in self.sub_limits.values()),
+            *(rule.clause_ref for rule in self.waiting_periods.values()),
+        ]
+        return tuple(dict.fromkeys(ref for ref in refs if ref is not None))
+
 
 def adjudicate(facts: ClaimFacts, policy: PolicyRules) -> Decision:
     """Apply configured terms only; all monetary arithmetic is Decimal-only."""
@@ -178,11 +190,16 @@ def adjudicate(facts: ClaimFacts, policy: PolicyRules) -> Decision:
                 item for key, item in policy.waiting_periods.items()
                 if key.casefold() in diagnosis_text
             )
+            before_waiting = allowed
             allowed = Decimal("0")
             steps.append(CalculationStep(
                 "waiting_period",
                 line.description,
-                {"diagnosis": diagnosis_text, "admission_date": admission_value},
+                {
+                    "diagnosis": diagnosis_text,
+                    "admission_date": admission_value,
+                    "before_waiting": before_waiting,
+                },
                 allowed,
                 applicable.clause_ref.as_dict(),
             ))

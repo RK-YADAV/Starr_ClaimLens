@@ -6,7 +6,12 @@ from datetime import date, timedelta
 import pytest
 
 from copilot import database
-from copilot.worker import _collect_duplicate_hashes, _date_flags, _safe_filename
+from copilot.worker import (
+    _collect_duplicate_hashes,
+    _date_flags,
+    _read_stored_file,
+    _safe_filename,
+)
 
 
 @pytest.fixture
@@ -20,6 +25,40 @@ def test_safe_filename_sanitizes_and_falls_back():
     assert _safe_filename("http://127.0.0.1:8765/CLM001/scan_01.pdf", 1) == "scan_01.pdf"
     assert _safe_filename("http://127.0.0.1:8765/path/weird%20name!!!.pdf", 2) == "weird_name___.pdf"
     assert _safe_filename("http://127.0.0.1:8765/", 3) == "document-3.bin"
+
+
+def test_read_stored_file_reuses_extracted_page_provenance(monkeypatch, tmp_path):
+    path = tmp_path / "already-extracted.pdf"
+    path.write_bytes(b"%PDF-1.4")
+    row = {
+        "file_id": "file-1",
+        "filename": path.name,
+        "object_path": str(path),
+        "sha256": "hash",
+        "classification": "bill",
+        "text_content": json.dumps(
+            {
+                "pages": [
+                    {
+                        "page": 2,
+                        "text": "Room Rent Rs. 100.00",
+                        "line_provenance": [
+                            {"line": 1, "text": "Room Rent Rs. 100.00", "bbox": [1, 2, 3, 4]}
+                        ],
+                    }
+                ]
+            }
+        ),
+    }
+
+    def unexpected_reextract(_path):
+        raise AssertionError("cached page extraction was recomputed")
+
+    monkeypatch.setattr("copilot.worker.extract_document_with_ocr", unexpected_reextract)
+    document = _read_stored_file(row)
+
+    assert document["pages"] == [(2, "Room Rent Rs. 100.00")]
+    assert document["page_provenance"][0][0]["bbox"] == [1, 2, 3, 4]
 
 
 def test_date_flags_detect_impossible_and_future_dates():

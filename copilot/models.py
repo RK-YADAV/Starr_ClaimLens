@@ -26,6 +26,7 @@ class Evidence:
     page: int | None
     excerpt: str | None = None
     bbox: list[float] | None = None
+    line: int | None = None
 
 
 @dataclass
@@ -80,3 +81,109 @@ class Decision:
     calculation_steps: list[CalculationStep]
     policy_version: str | None = None
     policy_hash: str | None = None
+
+
+@dataclass(frozen=True)
+class AdjudicationPayload:
+    decision: str | None
+    payable_amount: Decimal | None
+    deduction_breakdown: tuple[tuple[str, str, str], ...]
+    reason_codes: tuple[str, ...]
+    fraud_flags: tuple[str, ...]
+    citations: tuple[tuple[str | None, int | None, str | None, str], ...]
+
+    def __post_init__(self) -> None:
+        if self.payable_amount is not None and (
+            not isinstance(self.payable_amount, Decimal)
+            or not self.payable_amount.is_finite()
+        ):
+            raise TypeError("adjudication payable amount must be a finite Decimal")
+        if not all(
+            isinstance(value, tuple)
+            for value in (
+                self.deduction_breakdown,
+                self.reason_codes,
+                self.fraud_flags,
+                self.citations,
+            )
+        ):
+            raise TypeError("adjudication payload collections must be immutable tuples")
+        if any(not isinstance(item, tuple) for item in self.deduction_breakdown):
+            raise TypeError("deduction entries must be immutable tuples")
+        if any(not isinstance(item, tuple) for item in self.citations):
+            raise TypeError("citation entries must be immutable tuples")
+
+    @classmethod
+    def from_decision(
+        cls,
+        decision: Decision | None,
+        *,
+        fraud_flags: list[str] | tuple[str, ...] = (),
+        citations: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    ) -> AdjudicationPayload:
+        deduction_sources = {
+            "exclusion": "billed",
+            "room_rent_proportion": "billed",
+            "sub_limit": "before_cap",
+            "waiting_period": "before_waiting",
+            "copay": "allowed",
+        }
+        deductions: list[tuple[str, str, str]] = []
+        if decision:
+            for step in decision.calculation_steps:
+                input_name = deduction_sources.get(step.rule_id)
+                before = step.inputs.get(input_name) if input_name else None
+                if isinstance(before, Decimal):
+                    deductions.append(
+                        (
+                            step.rule_id,
+                            step.line_description,
+                            str((before - step.output).quantize(Decimal("0.01"))),
+                        )
+                    )
+
+        citation_entries = []
+        for citation in citations:
+            if not isinstance(citation, dict):
+                raise TypeError("adjudication citations must be objects")
+            document = citation.get("document")
+            page = citation.get("page", citation.get("page_number"))
+            section = citation.get("section", citation.get("section_id"))
+            quote = citation.get("quote", citation.get("raw_text", ""))
+            if page is not None and not isinstance(page, int):
+                raise TypeError("citation page must be an integer")
+            if any(value is not None and not isinstance(value, str) for value in (document, section, quote)):
+                raise TypeError("citation text metadata must be strings")
+            citation_entries.append((document, page, section, quote))
+
+        return cls(
+            decision=decision.decision if decision else None,
+            payable_amount=decision.payable_amount if decision else None,
+            deduction_breakdown=tuple(deductions),
+            reason_codes=tuple(decision.reason_codes) if decision else (),
+            fraud_flags=tuple(fraud_flags),
+            citations=tuple(dict.fromkeys(citation_entries)),
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "decision": self.decision,
+            "payable_amount": (
+                str(self.payable_amount) if self.payable_amount is not None else None
+            ),
+            "deduction_breakdown": [
+                {"rule_id": rule_id, "description": description, "amount": amount}
+                for rule_id, description, amount in self.deduction_breakdown
+            ],
+            "reason_codes": list(self.reason_codes),
+            "fraud_flags": list(self.fraud_flags),
+            "citations": [
+                {
+                    "document": document,
+                    "page_number": page,
+                    "section_id": section,
+                    "raw_text": raw_text,
+                }
+                for document, page, section, raw_text in self.citations
+            ],
+        }

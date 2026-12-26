@@ -5,6 +5,8 @@
 **Deadline:** Submission by Sunday 27 Dec 2026, 11:59 PM IST
 **Hard date:** Change request released 23 Dec 2026, 10:00 AM. Do not implement the new claim type or co-pay rule before release.
 
+> **Architecture update:** This older implementation guide is superseded wherever it conflicts with [PROPOSAL_ARCHITECTURE.md](./PROPOSAL_ARCHITECTURE.md). Claim flows use PyMuPDF first and only the approved `gpt-4.1-mini` / `text-embedding-3-small` Foundry deployments. Do not use Ollama, external web search, or a separate Form Recognizer/Document Intelligence resource.
+
 ---
 
 ## 0. Ground rules (apply throughout)
@@ -25,8 +27,9 @@ The default development, test, and demonstration profile runs locally with Docke
 |---|---|---|
 | Relational database and durable queue | Compose-managed PostgreSQL on the private Compose network | `DATABASE_URL` is configurable; do not substitute a public database endpoint |
 | Original files and page images | Compose-managed MinIO on the private Compose network, or a local filesystem adapter for unit tests | `OBJECT_STORE_ENDPOINT` and bucket are configurable; deployment owner supplies an India-resident endpoint |
-| OCR and image processing | Local Tesseract executable with `eng` and `hin` language data, plus local PyMuPDF/OpenCV/Pillow | No OCR data is sent to a hosted service |
-| LLM assistance | Optional local Ollama-compatible service, addressed by `LLM_BASE_URL` on the Compose network; disabled by default | `LLM_BASE_URL` and model name are placeholders. Do not configure a public endpoint or send claim data outside the approved India boundary |
+| OCR and image processing | PyMuPDF for clean digital PDFs; only flagged pages use the approved vision extractor when Foundry is configured | Never send clean digital pages to a model; unreadable pages remain unresolved if no approved extractor is available |
+| LLM assistance | `gpt-4.1-mini` only for flagged-page visual extraction and post-adjudication English/Hindi notices/explanations | `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` are environment/secret-manager values; no adjudication or arithmetic is delegated |
+| Policy retrieval | Local section/page-preserving TF-IDF retrieval, optionally hybridized with `text-embedding-3-small` | Keep exact citation metadata bound to each vector; do not embed or send whole PDFs |
 | SOAP core | Local mock SOAP server implementing the required WSDL/operations and deterministic fixtures | `SOAP_WSDL_URL` and `SOAP_ENDPOINT` are placeholders. The real insurer URL and credentials are supplied by the deployment owner and must be explicitly opted into |
 | Evaluation pack serving | Local static HTTP server bound to loopback or the Compose network | Use only the local pack URL; do not require a third-party file host |
 
@@ -52,9 +55,10 @@ SOAP_WSDL_URL=http://soap-mock:8080/?wsdl
 SOAP_ENDPOINT=http://soap-mock:8080/soap
 SOAP_USERNAME=
 SOAP_PASSWORD=
-LLM_MODE=disabled
-LLM_BASE_URL=http://ollama:11434
-LLM_MODEL=
+AZURE_OPENAI_ENDPOINT=
+AZURE_OPENAI_API_KEY=
+AZURE_OPENAI_CHAT_DEPLOYMENT=gpt-4.1-mini
+AZURE_OPENAI_EMBEDDING_DEPLOYMENT=text-embedding-3-small
 EVAL_HOOK_ENABLED=false
 EVAL_FILE_BASE_URL=http://host.docker.internal:8765
 PUBLIC_API_BASE_URL=http://127.0.0.1:8000
@@ -172,13 +176,13 @@ Complete each phase to its acceptance criteria before starting the next. Commit 
 
 ## 3. Phase A: Foundations
 
-**A1. Project scaffold.** Create the layout in section 1. Use Python 3.12. Dependencies in `pyproject.toml`: `fastapi`, `uvicorn`, `sqlalchemy`, `alembic`, `psycopg[binary]`, `pydantic`, `pydantic-settings`, `pyyaml`, `zeep`, `pillow`, `opencv-python-headless`, `pytesseract`, `pymupdf`, `imagehash`, `httpx`, `pytest`, `jinja2`.
+**A1. Project scaffold.** Create the layout in section 1. Use Python 3.12. Dependencies in `pyproject.toml`: `fastapi`, `uvicorn`, `sqlalchemy`, `alembic`, `psycopg[binary]`, `pydantic`, `pydantic-settings`, `pyyaml`, `zeep`, `pymupdf`, `httpx`, `pytest`, and `jinja2` as required by selected components. PyMuPDF is a runtime dependency; no Tesseract/OCR service is required.
 
-Use pinned, compatible versions and a lock file. Add `python-multipart` for upload routes, `argon2-cffi` for password hashing, and the project's chosen migration/test dependencies where needed. Tesseract and its language data are OS packages, not Python packages; install them in the Docker image and document the equivalent local Windows setup.
+Use pinned, compatible versions and a lock file. Add `python-multipart` for upload routes, `argon2-cffi` for password hashing, and the project's chosen migration/test dependencies where needed. Store credentials only in environment variables or the deployment secret manager.
 
 Acceptance: `pytest` runs and `uvicorn copilot.api.main:app` starts in local mode without cloud credentials or external service access. The import path must match the configured `src/` layout (for example, install the package in editable mode and run `uvicorn copilot.api.main:app`).
 
-**A2. Configuration.** Use `pydantic-settings` to load `DATABASE_URL`, `OBJECT_STORE_ENDPOINT`, `OBJECT_STORE_BUCKET`, `OBJECT_STORE_ACCESS_KEY`, `OBJECT_STORE_SECRET_KEY`, `OBJECT_STORE_MODE`, `SOAP_MODE`, `SOAP_WSDL_URL`, `SOAP_ENDPOINT`, `SOAP_USERNAME`, `SOAP_PASSWORD`, `LLM_MODE`, `LLM_BASE_URL`, `LLM_MODEL`, `EVAL_HOOK_ENABLED` (default `false`), `EVAL_FILE_BASE_URL`, `DATA_REGION` (must equal `IN` for the process to start), and `APP_ENV`. Provide a local `.env.example` using placeholders or Compose service names, never real credentials. `SOAP_MODE=mock`, `LLM_MODE=disabled`, local database/object-store endpoints, `DATA_REGION=IN`, and `EVAL_HOOK_ENABLED=false` are the safe defaults. A real SOAP or model connection is opt-in and must be explicitly configured by the deployment owner.
+**A2. Configuration.** Read deployment credentials only from `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`, with `AZURE_OPENAI_CHAT_DEPLOYMENT=gpt-4.1-mini` and `AZURE_OPENAI_EMBEDDING_DEPLOYMENT=text-embedding-3-small`; leave endpoint/key empty in `.env.example`. Also load `DATABASE_URL`, `OBJECT_STORE_ENDPOINT`, `OBJECT_STORE_BUCKET`, `OBJECT_STORE_ACCESS_KEY`, `OBJECT_STORE_SECRET_KEY`, `OBJECT_STORE_MODE`, `SOAP_MODE`, `SOAP_WSDL_URL`, `SOAP_ENDPOINT`, `SOAP_USERNAME`, `SOAP_PASSWORD`, `EVAL_HOOK_ENABLED` (default `false`), `EVAL_FILE_BASE_URL`, `DATA_REGION` (must equal `IN` for the process to start), and `APP_ENV`. Provide a local `.env.example` using placeholders or Compose service names, never real credentials. `SOAP_MODE=mock`, local database/object-store endpoints, `DATA_REGION=IN`, and `EVAL_HOOK_ENABLED=false` are the safe defaults. Model calls are opt-in; the app must start without Foundry credentials, and missing extraction evidence remains a review/query rather than a fabricated value.
 
 The process refuses to start if `DATA_REGION` is not `IN`, if the selected mode lacks its required configuration, or if a non-local LLM endpoint is configured in local mode. Do not require a hosted model key in order to start.
 
@@ -215,14 +219,14 @@ Duplicate handling: if the same SHA-256 already exists within the same claim, sk
 **B2. Render (`pipeline/render.py`).**
 - PDFs: rasterise each page at 200 DPI with PyMuPDF. If a page contains an embedded text layer, also store that text and mark the page `has_text_layer`.
 - Images: load with Pillow and apply EXIF orientation.
-- Rotation: try 0, 90, 180, 270 degrees; keep the orientation with the highest OCR word count on a 300-pixel-wide preview. (Use Tesseract `--psm 0` orientation detection if faster.)
+- Rotation: preserve the PDF page rotation and flag image-only/low-text pages for the configured visual extractor; do not introduce a separate OCR service.
 - Deskew: estimate skew with a Hough transform on the binarised page. Rotate to correct residual skew.
 - Quality score: implement the four measures and weights in `ARCHITECTURE.md` section 3.8 exactly. Read thresholds from `config/quality.yaml`.
 - Store the quality score and band (`good`, `low_quality`, `unreadable`) on the `page` row.
 
 Acceptance tests in `tests/unit/test_quality.py`: a synthetic sharp image scores at least 80; a Gaussian-blurred version scores below 60; a 15-degree skewed image scores below 40 on the skew component; a 90-degree rotated input is corrected before scoring.
 
-**B3. OCR (`pipeline/ocr.py`).** Run Tesseract with language `eng+hin`, `--oem 1`, `--psm 6` for bills and `--psm 3` otherwise. Return words with bounding boxes and confidence (0 to 1, from Tesseract's 0 to 100 divided by 100). For pages with band `unreadable`, skip OCR and record no text.
+**B3. Extraction (`copilot/ocr.py`).** Use PyMuPDF on clean digital pages, retaining exact page, line, and bounding-box provenance. Render only scanned, table-heavy, form-like, low-text, or low-quality pages to images and send them to the `gpt-4.1-mini` vision deployment through `Tier2Extractor`, in batches of at most five pages. Require strict structured JSON; if Foundry is unavailable, mark those pages for review without invoking another OCR model or fabricating text.
 
 **B4. Classification (`pipeline/classify.py`).** Rule first: keyword sets per document type (for example "Total", "GST", "Bill No" for `bill`; "Discharge", "Diagnosis", "Date of Discharge" for `discharge`; "Rx", "Tab", "Dose" for `prescription`; "Aadhaar", "PAN", "Passport", "Date of Birth" for `id`). If the rules yield a single type with at least 3 keyword hits, accept. Otherwise call the LLM provider with the OCR text and require JSON output `{"type": "...", "handwritten": true|false, "confidence": 0 to 1}`. Labels allowed: `bill`, `discharge`, `prescription`, `id`, `other`. A page with `handwritten: true` gets the `handwritten` flag, and its fields are capped at `needs_review`.
 
@@ -415,11 +419,11 @@ Acceptance: the eval report shows no unexplained decision changes on existing go
 
 ## 11. Phase I: Hardening and submission
 
-**I1. Docker Compose.** Provide a complete local stack: `api`, `worker`, `postgres`, `minio`, `soap-mock`, and optionally `ollama` (off by default). `api` and `worker` share one Dockerfile. Tesseract and `eng`/`hin` trained data are installed in the app image; OCR does not require a separate network service. Use named local volumes for PostgreSQL and MinIO; do not publish their ports beyond loopback for local development. Keep claim services on a private Compose network, configure health checks and dependency readiness, and do not expose object-store or database credentials in logs.
+**I1. Docker Compose.** Provide a complete local stack: `api`, `worker`, `postgres`, `minio`, and `soap-mock`. `api` and `worker` share one Dockerfile. Pass only `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_CHAT_DEPLOYMENT`, and `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` to the application, sourced from an ignored `.env` or the secret manager; do not pass them to the file server. Use named local volumes for PostgreSQL and MinIO; do not publish their ports beyond loopback for local development. Keep claim services on a private Compose network, configure health checks and dependency readiness, and do not expose object-store or model credentials in logs.
 
 `GET /healthz` returns `200` only when the database and selected object-store backend are reachable. Include readiness for the worker and local SOAP mock in an operations/readiness endpoint, but do not make a missing optional local LLM fail health. `docker compose up --build` must work from a clean clone after the documented local placeholders are copied/configured. Provide a one-command shutdown, and document how to preserve or remove local test volumes without deleting user claim data accidentally.
 
-**I2. README.** Document: purpose, architecture summary, local prerequisites (Docker Compose, Tesseract language data if running natively), setup/teardown steps, environment variables (names and purpose; no real values), how to bootstrap the first local admin safely, how to run tests, how to run the local eval harness, how to enable the eval hook, how to select the local SOAP mock, data residency statement, local-only credential warning, known limitations (including tamper detection limits and the handwriting dependency), and the CHANGELOG link. State clearly that the mock SOAP response is simulated and is not evidence of delivery to the real core.
+**I2. README.** Document: purpose, architecture summary, local prerequisites (Python/PyMuPDF or Docker Compose; no model credentials required to start), setup/teardown steps, environment variables (names and purpose; no real values), how to bootstrap the first local admin safely, how to run tests, how to run the local eval harness, how to enable the eval hook, how to select the local SOAP mock, data residency statement, local-only credential warning, known limitations (including tamper detection and visual-extraction quality), and the CHANGELOG link. State clearly that the mock SOAP response is simulated and is not evidence of delivery to the real core.
 
 **I3. Final checks.** Run in this order and fix any failure before continuing:
 

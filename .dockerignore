@@ -1,6 +1,7 @@
 .git
 .env
 .env.*
+secrets.env
 !.env.example
 .venv
 __pycache__

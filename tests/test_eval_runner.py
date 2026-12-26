@@ -150,7 +150,6 @@ def test_eval_runner_uses_only_intake_and_returned_status_url(tmp_path, monkeypa
         )
 
     client = httpx.Client(transport=httpx.MockTransport(handle))
-    monkeypatch.setenv("LLM_MODE", "disabled")
     report = run_evaluation(
         root,
         "http://127.0.0.1:8000",

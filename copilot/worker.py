@@ -15,8 +15,8 @@ from urllib.parse import unquote, urlsplit
 
 from copilot import database
 from copilot.ingestion import IntakeError, pinned_destination
-from copilot.models import EVAL_FLAGS
-from copilot.pipeline import extract_document, extract_facts
+from copilot.models import AdjudicationPayload, EVAL_FLAGS
+from copilot.pipeline import extract_document_with_ocr, extract_facts
 from copilot.policy import policy_for_number
 from copilot.rules import adjudicate
 
@@ -113,13 +113,36 @@ def _stage_done(claim_id: str, file_hash: str, stage: str, status: str = "comple
 
 def _read_stored_file(row: dict) -> dict:
     path = Path(row["object_path"])
-    pages, classification, _available = extract_document(path)
+    stored_text = row.get("text_content", "")
+    try:
+        stored = json.loads(stored_text)
+    except (TypeError, json.JSONDecodeError):
+        stored = None
+    if isinstance(stored, dict) and isinstance(stored.get("pages"), list):
+        page_records = stored["pages"]
+        if any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("page"), int)
+            or item["page"] < 1
+            or not isinstance(item.get("text"), str)
+            or not isinstance(item.get("line_provenance", []), list)
+            for item in page_records
+        ):
+            raise ValueError("stored document page data is invalid")
+        pages = [(item["page"], item["text"]) for item in page_records]
+        provenance = [item.get("line_provenance", []) for item in page_records]
+        classification = row["classification"]
+    else:
+        ocr_document, classification = extract_document_with_ocr(path)
+        pages = ocr_document.page_tuples
+        provenance = [page.line_provenance for page in ocr_document.pages]
     return {
         "file_id": row["file_id"],
         "filename": row["filename"],
         "sha256": row["sha256"],
         "classification": classification,
         "pages": pages,
+        "page_provenance": provenance,
     }
 
 
@@ -194,7 +217,21 @@ def process_claim(claim_id: str) -> None:
                 file_id = uuid.uuid4().hex
                 final_path = root / f"{file_id}-{safe_name}"
                 temporary.replace(final_path)
-                pages, classification, _ = extract_document(final_path)
+                ocr_document, classification = extract_document_with_ocr(final_path)
+                pages = ocr_document.page_tuples
+                stored_text = json.dumps(
+                    {
+                        "pages": [
+                            {
+                                "page": page.page,
+                                "text": page.text,
+                                "line_provenance": page.line_provenance,
+                            }
+                            for page in ocr_document.pages
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
                 db.execute(
                     """INSERT INTO stored_files(
                         file_id, claim_id, filename, object_path, sha256, media_type,
@@ -208,7 +245,7 @@ def process_claim(claim_id: str) -> None:
                         file_hash,
                         media_type,
                         classification,
-                        "\n".join(text for _, text in pages),
+                        stored_text,
                         max(1, len(pages)),
                         database.utcnow(),
                     ),
@@ -221,7 +258,7 @@ def process_claim(claim_id: str) -> None:
                     "sha256": file_hash,
                     "media_type": media_type,
                     "classification": classification,
-                    "text_content": "\n".join(text for _, text in pages),
+                    "text_content": stored_text,
                     "page_count": max(1, len(pages)),
                 }
             document_rows.append(row)
@@ -340,6 +377,11 @@ def process_claim(claim_id: str) -> None:
         "fields": fields,
         "fraud_flags": sorted({flag["check_id"] for flag in flags if flag["check_id"] in EVAL_FLAGS}),
     }
+    details["adjudication_payload"] = AdjudicationPayload.from_decision(
+        decision,
+        fraud_flags=result["fraud_flags"],
+        citations=[citation.as_dict() for citation in policy.citations],
+    ).as_dict()
     db = database.connect()
     try:
         db.execute(

@@ -1,21 +1,26 @@
 from __future__ import annotations
 
 import hashlib
-import io
-import os
-import shutil
-import subprocess
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from copilot.extraction import (
+    FoundryVisionExtractor,
+    RenderedPage,
+    Tier2Extractor,
+    extracted_data_as_text,
+)
+
 DEFAULT_QUALITY_CONFIG: dict[str, Any] = {
     "minimum_ocr_confidence": 0.65,
     "total_mismatch_tolerance_inr": "1.00",
     "low_quality_score": 40,
     "minimum_resolution_dpi": 100,
+    "minimum_embedded_text_words": 8,
 }
 
 
@@ -29,6 +34,7 @@ class OcrPageResult:
     method: str = "none"
     dpi: int | None = None
     language: str | None = None
+    line_provenance: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -114,101 +120,96 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def preprocess_image(image: Any) -> Any:
-    """Apply lightweight OpenCV preprocessing if installed; otherwise return image."""
-    try:
-        import cv2  # type: ignore[import-not-found]
-        import numpy as np  # type: ignore[import-not-found]
-        from PIL import Image  # type: ignore[import-not-found]
-    except ImportError:
-        return image
+def _line_provenance(page: Any) -> list[dict[str, Any]]:
+    provenance: list[dict[str, Any]] = []
+    line_number = 0
+    page_data = page.get_text("dict")
+    for block in page_data.get("blocks", []):
+        for line in block.get("lines", []):
+            text = "".join(
+                span.get("text", "") for span in line.get("spans", [])
+            ).strip()
+            if not text:
+                continue
+            line_number += 1
+            bbox = line.get("bbox")
+            provenance.append(
+                {
+                    "line": line_number,
+                    "text": text,
+                    "bbox": list(bbox) if bbox else None,
+                }
+            )
+    return provenance
+
+
+def _needs_tier2(
+    page: Any,
+    text: str,
+    quality_config: dict[str, Any] | None = None,
+) -> bool:
+    stripped = text.strip()
+    cfg = quality_config or load_quality_config()
+    min_words = int(cfg.get("minimum_embedded_text_words", 8))
+    if not stripped or len(stripped.split()) < min_words:
+        return True
+    if stripped.count("\ufffd") / len(stripped) > 0.02:
+        return True
+
+    lines = [line for line in stripped.splitlines() if line.strip()]
+    amount_count = re.compile(r"(?<!\w)\d[\d,]*(?:\.\d{1,2})?(?!\w)")
+    if sum(len(amount_count.findall(line)) >= 2 for line in lines) >= 3:
+        return True
+    if sum(bool(re.search(r"\s{3,}", line)) for line in lines) >= 3:
+        return True
+
+    form_labels = re.compile(
+        r"\b(name|date|address|patient|member|signature|policy number)\s*:",
+        re.IGNORECASE,
+    )
+    if len(form_labels.findall(stripped)) >= 4 and re.search(
+        r"_{3,}|□|☐|\[\s*\]", stripped
+    ):
+        return True
 
     try:
-        arr = np.array(image.convert("RGB"))
-        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-        denoised = cv2.medianBlur(gray, 3)
-        thresh = cv2.adaptiveThreshold(
-            denoised,
-            255,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY,
-            31,
-            11,
-        )
-        return Image.fromarray(thresh)
-    except Exception:
-        return image
-
-
-def _ocr_pil_image(
-    image: Any,
-    lang: str = "eng+hin",
-    preprocess: bool = True,
-    timeout: int = 30,
-) -> tuple[str, float | None, str]:
-    import pytesseract  # type: ignore[import-not-found]
-
-    target = preprocess_image(image) if preprocess else image
-    used_lang = lang
-    try:
-        data = pytesseract.image_to_data(
-            target,
-            lang=lang,
-            output_type=pytesseract.Output.DICT,
-            timeout=timeout,
-        )
-    except Exception:
-        used_lang = "eng"
-        data = pytesseract.image_to_data(
-            target,
-            lang="eng",
-            output_type=pytesseract.Output.DICT,
-            timeout=timeout,
-        )
-
-    words: list[str] = []
-    confs: list[float] = []
-    texts = data.get("text", [])
-    raw_confs = data.get("conf", [])
-    for word, raw_conf in zip(texts, raw_confs):
-        if word and str(word).strip():
-            words.append(str(word).strip())
-        try:
-            c = float(raw_conf)
-            if c >= 0:
-                confs.append(c / 100.0)
-        except (TypeError, ValueError):
-            continue
-
-    text = " ".join(words)
-    if not text.strip():
-        try:
-            text = pytesseract.image_to_string(target, lang=used_lang, timeout=timeout)
-        except Exception:
-            text = ""
-    confidence = round(sum(confs) / len(confs), 4) if confs else None
-    return text, confidence, used_lang
+        width = float(page.rect.width)
+        left_blocks = 0
+        right_blocks = 0
+        for block in page.get_text("blocks"):
+            if len(block) < 5 or len(str(block[4]).strip()) < 20:
+                continue
+            if float(block[0]) < width * 0.42:
+                left_blocks += 1
+            elif float(block[0]) > width * 0.58:
+                right_blocks += 1
+        if left_blocks >= 2 and right_blocks >= 2:
+            return True
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return False
 
 
 def _ocr_pdf(
     path: Path,
-    lang: str = "eng+hin",
     dpi: int = 200,
-    preprocess: bool = True,
     quality_config: dict[str, Any] | None = None,
+    tier2_extractor: Tier2Extractor | None = None,
 ) -> OcrDocumentResult:
     cfg = quality_config or load_quality_config()
     render_dpi = max(dpi, int(cfg.get("minimum_resolution_dpi", 100)))
     digest = _sha256(path)
     try:
-        import fitz  # type: ignore[import-not-found]
+        import pymupdf
 
-        pages: list[OcrPageResult] = []
-        used_ocr = False
-        with fitz.open(path) as document:
+        pages: list[OcrPageResult | None] = []
+        flagged: list[tuple[int, Any]] = []
+        used_vision = False
+        with pymupdf.open(path) as document:
             for index, page in enumerate(document):
                 text = page.get_text("text") or ""
-                if text.strip():
+                line_provenance = _line_provenance(page)
+                if text.strip() and not _needs_tier2(page, text, cfg):
                     score, band = _score_quality(None, text, cfg)
                     pages.append(
                         OcrPageResult(
@@ -220,87 +221,80 @@ def _ocr_pdf(
                             method="embedded_text",
                             dpi=None,
                             language=None,
+                            line_provenance=line_provenance,
                         )
                     )
                     continue
-                try:
-                    from PIL import Image  # type: ignore[import-not-found]
-
+                if tier2_extractor is not None:
                     pixmap = page.get_pixmap(dpi=render_dpi, alpha=False)
-                    image = Image.open(io.BytesIO(pixmap.tobytes("png")))
-                    ocr_text, confidence, used_lang = _ocr_pil_image(
-                        image, lang=lang, preprocess=preprocess
+                    flagged.append((index + 1, pixmap.tobytes("png")))
+                pages.append(None)
+
+        if flagged and tier2_extractor is not None:
+            for start in range(0, len(flagged), 5):
+                batch = flagged[start : start + 5]
+                extracted = tier2_extractor.extract_batch(
+                    [
+                        RenderedPage(page_number=page_number, image=image)
+                        for page_number, image in batch
+                    ]
+                )
+                expected_pages = {page_number for page_number, _image in batch}
+                if set(extracted) != expected_pages:
+                    raise ValueError("Tier 2 extractor returned incomplete page results")
+                for page_number, _image in batch:
+                    page_text = extracted_data_as_text(extracted[page_number])
+                    used_vision = True
+                    pages[page_number - 1] = OcrPageResult(
+                        page=page_number,
+                        text=page_text,
+                        confidence=None,
+                        quality_score=None,
+                        quality_band="review",
+                        method="gpt-4.1-mini-vision",
+                        dpi=render_dpi,
+                        line_provenance=[
+                            {"line": line_number, "text": line, "bbox": None}
+                            for line_number, line in enumerate(
+                                page_text.splitlines(), start=1
+                            )
+                        ],
                     )
-                    used_ocr = True
-                    score, band = _score_quality(confidence, ocr_text, cfg)
-                    pages.append(
-                        OcrPageResult(
-                            page=index + 1,
-                            text=ocr_text,
-                            confidence=confidence,
-                            quality_score=score,
-                            quality_band=band,
-                            method="pytesseract",
-                            dpi=render_dpi,
-                            language=used_lang,
-                        )
-                    )
-                except (ImportError, OSError, RuntimeError):
-                    pages.append(
-                        OcrPageResult(
-                            page=index + 1,
-                            text="",
-                            confidence=None,
-                            quality_score=None,
-                            quality_band="unscored",
-                            method="unavailable",
-                            dpi=render_dpi,
-                            language=None,
-                        )
-                    )
+
+        used_tier2_unavailable = False
+        for index, page_result in enumerate(pages):
+            if page_result is not None:
+                continue
+            page_number = index + 1
+            used_tier2_unavailable = tier2_extractor is None
+            pages[index] = OcrPageResult(
+                page=page_number,
+                text="",
+                confidence=None,
+                quality_score=None,
+                quality_band="unscored",
+                method="tier2_unavailable",
+                dpi=render_dpi,
+            )
         if pages:
-            engine = "pymupdf+pytesseract" if used_ocr else "pymupdf"
+            engine = (
+                "pymupdf+gpt-4.1-mini-vision"
+                if used_vision
+                else "pymupdf+tier2_unavailable"
+                if used_tier2_unavailable
+                else "pymupdf"
+            )
             return OcrDocumentResult(
                 path=str(path),
                 filename=path.name,
                 sha256=digest,
-                pages=pages,
+                pages=[page for page in pages if page is not None],
                 available=True,
                 engine=engine,
             )
     except (ImportError, RuntimeError, ValueError):
-        pass
-
-    binary = shutil.which("pdftotext")
-    if binary:
-        try:
-            completed = subprocess.run(
-                [binary, "-layout", str(path), "-"],
-                check=True,
-                capture_output=True,
-                timeout=20,
-            )
-            text = completed.stdout.decode("utf-8", "replace")
-            score, band = _score_quality(None, text, cfg)
-            return OcrDocumentResult(
-                path=str(path),
-                filename=path.name,
-                sha256=digest,
-                pages=[
-                    OcrPageResult(
-                        page=1,
-                        text=text,
-                        confidence=None,
-                        quality_score=score,
-                        quality_band=band,
-                        method="pdftotext",
-                    )
-                ],
-                available=True,
-                engine="pdftotext",
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+        if tier2_extractor is not None:
+            raise
 
     return OcrDocumentResult(
         path=str(path),
@@ -314,20 +308,17 @@ def _ocr_pdf(
 
 def _ocr_image(
     path: Path,
-    lang: str = "eng+hin",
-    preprocess: bool = True,
-    quality_config: dict[str, Any] | None = None,
+    tier2_extractor: Tier2Extractor | None = None,
 ) -> OcrDocumentResult:
-    cfg = quality_config or load_quality_config()
     digest = _sha256(path)
-    try:
-        from PIL import Image  # type: ignore[import-not-found]
-
-        with Image.open(path) as image:
-            text, confidence, used_lang = _ocr_pil_image(
-                image, lang=lang, preprocess=preprocess
-            )
-        score, band = _score_quality(confidence, text, cfg)
+    if tier2_extractor is not None:
+        image_type = "image/png" if path.suffix.casefold() == ".png" else "image/jpeg"
+        extracted = tier2_extractor.extract_batch(
+            [RenderedPage(page_number=1, image=path.read_bytes(), mime_type=image_type)]
+        )
+        if set(extracted) != {1}:
+            raise ValueError("Tier 2 extractor returned incomplete image results")
+        text = extracted_data_as_text(extracted[1])
         return OcrDocumentResult(
             path=str(path),
             filename=path.name,
@@ -336,89 +327,62 @@ def _ocr_image(
                 OcrPageResult(
                     page=1,
                     text=text,
-                    confidence=confidence,
-                    quality_score=score,
-                    quality_band=band,
-                    method="pytesseract",
-                    language=used_lang,
+                    confidence=None,
+                    quality_score=None,
+                    quality_band="review",
+                    method="gpt-4.1-mini-vision",
+                    line_provenance=[
+                        {"line": line_number, "text": line, "bbox": None}
+                        for line_number, line in enumerate(text.splitlines(), start=1)
+                    ],
                 )
             ],
             available=True,
-            engine="pytesseract",
+            engine="gpt-4.1-mini-vision",
         )
-    except (ImportError, OSError, RuntimeError):
-        pass
-
-    binary = shutil.which("tesseract")
-    if binary:
-        try:
-            completed = subprocess.run(
-                [binary, str(path), "stdout", "-l", "eng"],
-                check=True,
-                capture_output=True,
-                timeout=30,
-            )
-            text = completed.stdout.decode("utf-8", "replace")
-            score, band = _score_quality(None, text, cfg)
-            return OcrDocumentResult(
-                path=str(path),
-                filename=path.name,
-                sha256=digest,
-                pages=[
-                    OcrPageResult(
-                        page=1,
-                        text=text,
-                        confidence=None,
-                        quality_score=score,
-                        quality_band=band,
-                        method="tesseract_cli",
-                        language="eng",
-                    )
-                ],
-                available=True,
-                engine="tesseract_cli",
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
-
     return OcrDocumentResult(
         path=str(path),
         filename=path.name,
         sha256=digest,
-        pages=[],
+        pages=[
+            OcrPageResult(
+                page=1,
+                text="",
+                confidence=None,
+                quality_score=None,
+                quality_band="unscored",
+                method="tier2_unavailable",
+            )
+        ],
         available=False,
-        engine="unavailable",
+        engine="tier2_unavailable",
     )
 
 
 def run_ocr(
     path: Path,
-    lang: str | None = None,
     dpi: int = 200,
-    preprocess: bool = True,
     quality_config: dict[str, Any] | None = None,
+    tier2_extractor: Tier2Extractor | None = None,
 ) -> OcrDocumentResult:
-    """Run OCR / text extraction on a claim or policy document (PDF or image)."""
-    target_lang = lang or os.getenv("OCR_LANG", "eng+hin")
+    """Extract clean PDF text locally and escalate only flagged pages."""
+    extractor = tier2_extractor or FoundryVisionExtractor.from_environment()
     if path.suffix.casefold() == ".pdf":
         return _ocr_pdf(
             path,
-            lang=target_lang,
             dpi=dpi,
-            preprocess=preprocess,
             quality_config=quality_config,
+            tier2_extractor=extractor,
         )
     return _ocr_image(
         path,
-        lang=target_lang,
-        preprocess=preprocess,
-        quality_config=quality_config,
+        tier2_extractor=extractor,
     )
 
 
 def extract_policy_ocr(path: Path, max_chars: int = 40000) -> dict[str, Any]:
     """Extract policy wording text from a policy PDF for LLM settlement handoff."""
-    result = run_ocr(path, preprocess=False)
+    result = run_ocr(path)
     text = result.full_text[:max_chars]
     return {
         "filename": result.filename,

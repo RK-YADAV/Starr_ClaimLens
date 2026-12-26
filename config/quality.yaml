@@ -2,3 +2,4 @@ minimum_ocr_confidence: 0.65
 total_mismatch_tolerance_inr: "1.00"
 low_quality_score: 40
 minimum_resolution_dpi: 100
+minimum_embedded_text_words: 8

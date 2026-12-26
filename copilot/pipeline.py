@@ -2,10 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import difflib
-import io
 import re
-import shutil
-import subprocess
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -24,81 +21,6 @@ DATE_RE = re.compile(
     r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|"
     r"\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})\b"
 )
-
-
-def _text_from_pdf(path: Path) -> tuple[list[tuple[int, str]], bool]:
-    try:
-        import fitz  # type: ignore[import-not-found]
-
-        pages = []
-        with fitz.open(path) as document:
-            for index, page in enumerate(document):
-                text = page.get_text("text")
-                if not text.strip():
-                    try:
-                        from PIL import Image  # type: ignore[import-not-found]
-                        import pytesseract  # type: ignore[import-not-found]
-
-                        pixmap = page.get_pixmap(dpi=200, alpha=False)
-                        image = Image.open(io.BytesIO(pixmap.tobytes("png")))
-                        try:
-                            text = pytesseract.image_to_string(
-                                image, lang="eng+hin", timeout=30
-                            )
-                        except Exception:
-                            text = pytesseract.image_to_string(
-                                image, lang="eng", timeout=30
-                            )
-                    except (ImportError, OSError, RuntimeError):
-                        text = ""
-                pages.append((index + 1, text))
-        if pages:
-            return pages, True
-    except (ImportError, RuntimeError, ValueError):
-        pass
-    binary = shutil.which("pdftotext")
-    if binary:
-        try:
-            completed = subprocess.run(
-                [binary, "-layout", str(path), "-"],
-                check=True,
-                capture_output=True,
-                timeout=20,
-            )
-            return [(1, completed.stdout.decode("utf-8", "replace"))], True
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return [], False
-
-
-def _text_from_image(path: Path) -> tuple[list[tuple[int, str]], bool]:
-    try:
-        from PIL import Image  # type: ignore[import-not-found]
-        import pytesseract  # type: ignore[import-not-found]
-
-        with Image.open(path) as image:
-            try:
-                text = pytesseract.image_to_string(
-                    image, lang="eng+hin", timeout=30
-                )
-            except Exception:
-                text = pytesseract.image_to_string(image, lang="eng", timeout=30)
-        return [(1, text)], True
-    except (ImportError, OSError, RuntimeError):
-        pass
-    binary = shutil.which("tesseract")
-    if binary:
-        try:
-            completed = subprocess.run(
-                [binary, str(path), "stdout", "-l", "eng"],
-                check=True,
-                capture_output=True,
-                timeout=30,
-            )
-            return [(1, completed.stdout.decode("utf-8", "replace"))], True
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return [], False
 
 
 def extract_document(path: Path) -> tuple[list[tuple[int, str]], str, bool]:
@@ -150,8 +72,10 @@ def extract_facts(
     documents: list[dict[str, Any]], hashes: list[str]
 ) -> tuple[ClaimFacts, dict[str, Any], list[str]]:
     text_pages: list[tuple[str, int, str, str]] = []
+    line_sources: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for document in documents:
-        for page_number, text in document["pages"]:
+        provenance_by_page = document.get("page_provenance", [])
+        for page_index, (page_number, text) in enumerate(document["pages"]):
             text_pages.append(
                 (
                     document["file_id"],
@@ -160,6 +84,10 @@ def extract_facts(
                     text,
                 )
             )
+            if page_index < len(provenance_by_page):
+                page_lines = provenance_by_page[page_index]
+                if isinstance(page_lines, list):
+                    line_sources[(document["file_id"], page_number)] = page_lines
     combined = "\n".join(row[3] for row in text_pages)
     issues: list[str] = []
     if not any(row[2] == "bill" for row in text_pages):
@@ -169,12 +97,42 @@ def extract_facts(
     if not text_pages or not any(text.strip() for *_, text in text_pages):
         issues.append("OCR_UNAVAILABLE_OR_NO_TEXT")
 
+    def source_line_geometry(
+        file_id: str, page: int, line_number: int
+    ) -> tuple[int, list[float] | None]:
+        source_lines = line_sources.get((file_id, page), [])
+        if line_number > len(source_lines):
+            return line_number, None
+        source = source_lines[line_number - 1]
+        if not isinstance(source, dict):
+            return line_number, None
+        source_line = source.get("line")
+        source_line = source_line if isinstance(source_line, int) else line_number
+        raw_bbox = source.get("bbox")
+        bbox = (
+            [float(value) for value in raw_bbox]
+            if isinstance(raw_bbox, list)
+            and all(isinstance(value, (int, float)) for value in raw_bbox)
+            else None
+        )
+        return source_line, bbox
+
     def evidence_for(matched: str | None) -> Evidence | None:
         if not matched:
             return None
         for file_id, page, _, text in text_pages:
-            if matched.casefold() in text.casefold():
-                return Evidence(file_id=file_id, page=page, excerpt=matched[:240])
+            for line_number, line in enumerate(text.splitlines(), start=1):
+                if matched.casefold() in line.casefold():
+                    source_line, bbox = source_line_geometry(
+                        file_id, page, line_number
+                    )
+                    return Evidence(
+                        file_id=file_id,
+                        page=page,
+                        excerpt=matched[:240],
+                        bbox=bbox,
+                        line=source_line,
+                    )
         return None
 
     patterns = {
@@ -205,21 +163,22 @@ def extract_facts(
             normalized = _as_money(value)
         elif key in ("admission_date", "discharge_date") and value:
             normalized = _normalise_date(value)
-        issues.append(f"QUALITY_LOW_CONFIDENCE:{key}")
         source = evidence_for(excerpt)
+        if normalized is None or source is None:
+            issues.append(f"QUALITY_LOW_CONFIDENCE:{key}")
         fields[key] = FieldValue(
             value=normalized,
             provenance="extracted",
             confidence=None,
             source=source,
-            review_required=True,
+            review_required=(normalized is None or source is None),
         )
 
     lines: list[BillLine] = []
     for file_id, page, category, text in text_pages:
         if category != "bill":
             continue
-        for raw_line in text.splitlines():
+        for line_number, raw_line in enumerate(text.splitlines(), start=1):
             amounts = list(MONEY_RE.finditer(raw_line))
             if not amounts:
                 continue
@@ -229,15 +188,28 @@ def extract_facts(
             if not description or amount is None or len(description) > 100:
                 continue
             normalized_description = re.sub(r"\s+", " ", description).casefold()
-            if re.search(r"\b(total|subtotal|grand total|amount due)\b", normalized_description):
+            if re.search(
+                r"\b(total|subtotal|grand total|amount due|"
+                r"admission date|discharge date|date of admission|date of discharge|"
+                r"admitted on|discharged on|patient name|member name|diagnosis|"
+                r"invoice date|bill date|policy number|member id|patient id)\b",
+                normalized_description,
+            ):
                 continue
             line_category = _line_category(normalized_description)
+            source_line, bbox = source_line_geometry(file_id, page, line_number)
             lines.append(
                 BillLine(
                     description=description,
                     amount=amount,
                     category=line_category,
-                    evidence=Evidence(file_id=file_id, page=page, excerpt=raw_line[:240]),
+                    evidence=Evidence(
+                        file_id=file_id,
+                        page=page,
+                        excerpt=raw_line[:240],
+                        bbox=bbox,
+                        line=source_line,
+                    ),
                     confidence=None,
                     review_required=True,
                 )

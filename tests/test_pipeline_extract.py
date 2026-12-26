@@ -31,6 +31,14 @@ def test_extract_facts_parses_money_dates_lines_and_total_mismatch():
                     "Diagnosis: Dengue fever\n",
                 )
             ],
+            "page_provenance": [
+                [
+                    {"line": 1, "bbox": [1.0, 2.0, 3.0, 4.0]},
+                    {"line": 2, "bbox": [1.0, 5.0, 3.0, 7.0]},
+                    {"line": 3, "bbox": [1.0, 8.0, 3.0, 10.0]},
+                    {"line": 4, "bbox": [1.0, 11.0, 3.0, 13.0]},
+                ]
+            ],
         },
         {
             "file_id": "bill1",
@@ -43,10 +51,19 @@ def test_extract_facts_parses_money_dates_lines_and_total_mismatch():
                     "Grand Total: 1,000.00\n",
                 )
             ],
+            "page_provenance": [
+                [
+                    {"line": 1, "bbox": [4.0, 2.0, 6.0, 4.0]},
+                    {"line": 2, "bbox": [4.0, 5.0, 6.0, 7.0]},
+                    {"line": 3, "bbox": [4.0, 8.0, 6.0, 10.0]},
+                ]
+            ],
         },
     ]
     facts, details, reasons = extract_facts(docs, ["hash1"])
     assert facts.fields["patient_name"].value == "Asha Rao"
+    assert facts.fields["patient_name"].source.line == 1
+    assert facts.fields["patient_name"].source.bbox == [1.0, 2.0, 3.0, 4.0]
     assert facts.fields["admission_date"].value == "2026-01-01"
     assert facts.fields["discharge_date"].value == "2026-01-03"
     assert facts.fields["diagnosis"].value == "Dengue fever"
@@ -55,13 +72,15 @@ def test_extract_facts_parses_money_dates_lines_and_total_mismatch():
         Decimal("200.00"),
         Decimal("100.00"),
     ]
+    assert facts.lines[0].evidence.line == 1
+    assert facts.lines[0].evidence.bbox == [4.0, 2.0, 6.0, 4.0]
     assert {line.category for line in facts.lines} == {"room", "nursing"}
     assert "TOTAL_MISMATCH" in reasons
     assert details["fields"]["total_billed"]["value"] == "1000.00"
 
 
-def test_bill_line_extractor_can_misread_date_years_as_amounts():
-    """Regression guard: date lines on bill pages currently yield spurious amounts."""
+def test_bill_line_extractor_ignores_date_metadata_lines():
+    """Date/metadata lines on bill pages must not be parsed as bill line amounts."""
     docs = [
         {
             "file_id": "bill1",
@@ -69,15 +88,16 @@ def test_bill_line_extractor_can_misread_date_years_as_amounts():
             "pages": [
                 (
                     1,
-                    "Admission Date: 01/01/2026\nRoom Rent 200.00\nGrand Total: 200.00\n",
+                    "Admission Date: 01/01/2026\nDischarge Date: 03/01/2026\n"
+                    "Room Rent 200.00\nGrand Total: 200.00\n",
                 )
             ],
         }
     ]
-    facts, _details, _reasons = extract_facts(docs, ["h"])
+    facts, _details, reasons = extract_facts(docs, ["h"])
     amounts = [line.amount for line in facts.lines]
-    assert Decimal("2026.00") in amounts
-    assert Decimal("200.00") in amounts
+    assert amounts == [Decimal("200.00")]
+    assert "TOTAL_MISMATCH" not in reasons
 
 
 def test_extract_facts_missing_docs_and_empty_text():

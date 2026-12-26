@@ -6,7 +6,9 @@ This repository contains a local-first, officer-assistance prototype for the sup
 
 - FastAPI service with durable SQLite queue/state, async worker, health/readiness endpoints, and the opt-in `POST /api/eval/claims` / status contract.
 - Strict local-file URL allowlist, redirect rejection, DNS checks and pinned IP fetch, 25 MB per-file limit, PDF/JPEG/PNG signature validation, and local file storage.
-- Optional local PyMuPDF/Tesseract extraction, deterministic regex field/line extraction, field provenance/evidence links, internal review flags, and `Decimal` arithmetic in the policy rules engine.
+- PyMuPDF-first PDF extraction with page/line provenance; flagged pages use the bounded `gpt-4.1-mini` vision extractor when Foundry is configured, while deterministic regex extraction and `Decimal` adjudication remain local.
+- Section/page-preserving policy chunks and hybrid TF-IDF + optional Foundry vector retrieval using `text-embedding-3-small`.
+- Ready claims retain an immutable adjudication payload (decision, payable, Decimal-derived deductions, reasons, fraud flags, and exact citations) in protected workbench details.
 - Append-only SQLite audit events, queue/detail/metrics APIs, basic local review UI, and a local **simulated** core adapter with idempotent submissions and reconciliation status.
 - Docker Compose and native Python run modes. Runtime code does not import, read, or compare against `gold_set_20.json`.
 
@@ -18,7 +20,7 @@ The loader accepts explicitly mapped `policies/<profile>/vN/rules.yaml` files ke
 
 ## Local setup
 
-Python 3.12 is recommended. For the API and evaluation harness, install the declared test/eval dependencies. OCR dependencies are optional; add `[ocr]` and a local Tesseract executable with language data (`eng`, optionally `hin`) only when available.
+Python 3.12 is recommended. PyMuPDF is a core dependency for Tier 1 document extraction. For tests, install the declared test dependencies. Foundry calls remain optional for local startup; without configured credentials, scanned/image pages remain unresolved for officer review.
 
 ```powershell
 python -m pip install -e ".[test]"
@@ -40,7 +42,7 @@ For a local container demo, copy `.env.example` to `.env`, set a unique `ADMIN_B
 
 ## Build and export the deployment image
 
-The Dockerfile builds the API runtime image `starr-claims-copilot:local`. It contains the Python service and local OCR binaries/language data, runs as a non-root user, includes a health check, and excludes claim packs, gold answers, tests, reports, and local secrets from its build context. SQLite and uploaded documents are stored under `/data`; mount persistent storage there. The image defaults to `SOAP_MODE=mock` and `LLM_MODE=disabled`, so it never submits real core decisions or sends claim content to a hosted model.
+The Dockerfile builds the API runtime image `starr-claims-copilot:local`. It contains the Python service and local OCR binaries/language data, runs as a non-root user, includes a health check, and excludes claim packs, gold answers, tests, reports, and local secrets from its build context. SQLite and uploaded documents are stored under `/data`; mount persistent storage there. The image defaults to `SOAP_MODE=mock`; Foundry calls remain disabled until their endpoint, key, and approved deployment names are explicitly configured.
 
 With Docker Desktop/Engine running, build and smoke-test the image:
 
@@ -102,9 +104,7 @@ python -m eval.run_eval `
 
 For Compose, run the same command on the host after `docker compose up --build` with the `.env` opt-in enabled; both API and file server are published on loopback. `--run-id` must be unique for each invocation (or use a new timestamped ID); API claims are retained and are not overwritten. Default polling is every 2 seconds, with a 600-second per-claim timeout. The runner rejects public API/file-server hosts and status URLs that change origin or claim route.
 
-The JSON report includes field precision/recall/F1, exact decision accuracy/confusion (missing/failed decisions count as incorrect), per-claim payable absolute/percentage error and median/P90/share within 2%, and latency median/P90 from intake to `ready`. Fraud precision/recall is calculated only if gold rows provide `fraud_flags`; the current 20-row gold set does not, so the report marks those metrics unavailable rather than assuming no flags. Model/OCR cost rates are configurable with `--model-cost-per-1k-tokens` and `--ocr-cost-per-second`; the current eval status contract exposes neither token counts nor local OCR CPU durations, so unmeasured per-claim costs are reported `null`, not as zero. Disabled-model cost is explicitly zero. Internal per-stage timings and policy version are likewise not exposed through the public eval status contract. Set `LLM_MODE=disabled` for deterministic no-model runs.
-
-An Ollama-compatible client is available for the separate experimental OCR-to-LLM handoff script (`scripts/run_ocr_llm_batch.py`) when `LLM_MODE=ollama`, `LLM_BASE_URL`, and `LLM_MODEL` are configured. The normal API worker and officer workbench do not invoke that handoff, and its output does not drive the deterministic rules engine or payable amount. Keep `LLM_MODE=disabled` for ordinary local/API evaluation; never point the experimental client at an unapproved or non-India-resident model endpoint.
+The JSON report includes field precision/recall/F1, exact decision accuracy/confusion (missing/failed decisions count as incorrect), per-claim payable absolute/percentage error and median/P90/share within 2%, and latency median/P90 from intake to `ready`. Fraud precision/recall is calculated only if gold rows provide `fraud_flags`; the current 20-row gold set does not, so the report marks those metrics unavailable rather than assuming no flags. Model/OCR cost rates are configurable with `--model-cost-per-1k-tokens` and `--ocr-cost-per-second`; the current eval status contract exposes neither token counts nor local OCR CPU durations, so unmeasured per-claim costs are reported `null`, not as zero. With no Foundry credentials configured, deterministic local runs make no model calls.
 
 ## API/workbench authentication
 
@@ -128,10 +128,10 @@ The HTML queue/detail pages are a local shell over these authenticated APIs. Do 
 
 ## Data, privacy, and known limitations
 
-- All application files, derived values, SQLite state, and audit data stay in the local `DATA_DIR`/Compose volume. The API OCR path invokes local PyMuPDF/Tesseract only. The optional experimental Ollama handoff is not part of API processing and must use an explicitly approved local endpoint; no hosted endpoint or model credentials are required by the default profile.
+- With no Foundry credentials configured, application files, derived values, SQLite state, and audit data stay in the local `DATA_DIR`/Compose volume. When configured, only flagged page images and post-adjudication language payloads are sent to the approved Foundry endpoint; clean digital pages and all adjudication remain local.
 - `.env.example` has only safe local settings; `.env` is ignored. Never reuse sample values outside an isolated machine.
 - No request/document contents or SOAP credentials are logged. The evaluation file server suppresses access-path logs.
-- This environment was verified to have Python 3.12.7 but no `fitz`, `pytesseract`, Pillow, OpenCV, or `tesseract` executable. OCR execution and image extraction were therefore not validated here. The `.[ocr]` extra declares the Python packages and the Dockerfile installs Tesseract; a local OS Tesseract executable with language data is still needed. If OCR packages/language data are absent, scanned PDFs/images become unresolved rather than fabricated values. Handwriting, Hindi accuracy, OCR confidence scoring, image quality metrics, near-duplicate/tamper detection, and source-image overlays are not complete.
+- PyMuPDF is required and declared as a core dependency. Without configured Foundry credentials, unreadable pages remain unresolved for officer review rather than being sent to a different OCR engine. Handwriting/Hindi extraction quality, confidence calibration, image quality metrics, near-duplicate/tamper detection, and source-image overlays still require evaluation.
 - The policy product/member mapping is unresolved and no monetary policy profile is activated. Do not treat generated payable amounts as production recommendations.
 - The mock core does not make a SOAP request, model real latency/session expiry/retries, or evidence delivery to the real core. Production WSDL, operation mapping, session handling, credentials and reconciliation are deployment work.
 - Officer-to-claim assignment enforcement and password recovery/MFA are not implemented. Pilot data must be synthetic or approved and kept in the local/private India-resident environment.
@@ -161,7 +161,7 @@ python -m pytest -q
 python -m pytest -q --cov=copilot --cov=eval --cov-report=term-missing
 ```
 
-Tests cover Decimal policy arithmetic, citations, unresolved-policy safety, URL allowlisting, SOAP mock idempotency, SQLite audit append-only behavior, extraction/classification helpers, worker filename/date/duplicate helpers, workbench auth/actions/path safety, eval/runtime separation, conversion of the actual root gold/index schemas (including invalid-pack errors), metric scoring, and eval API/status response contracts. Dependencies are declared in `pyproject.toml`; OCR libraries are optional extras and the OS Tesseract executable/language packs must be installed separately.
+Tests cover Decimal policy arithmetic, citations, unresolved-policy safety, URL allowlisting, SOAP mock idempotency, SQLite audit append-only behavior, extraction/classification helpers, worker filename/date/duplicate helpers, workbench auth/actions/path safety, eval/runtime separation, conversion of the actual root gold/index schemas (including invalid-pack errors), metric scoring, and eval API/status response contracts. Dependencies, including PyMuPDF, are declared in `pyproject.toml`.
 
 See [CHANGELOG.md](CHANGELOG.md). The implementation intentionally leaves the unprovided 23 Dec change request unimplemented rather than guessing its claim type or co-pay rule.
 
@@ -169,11 +169,11 @@ See [CHANGELOG.md](CHANGELOG.md). The implementation intentionally leaves the un
 
 The repository includes a local-first OCR layer, an LLM settlement handoff layer, and a 4-agent workflow (`copilot/agents/`) inspired by `alisoliman/insurance-multi-agent` for English and Hindi health claims:
 
-- **OCR Layer (`copilot/ocr.py`)**: Extracts text, word-level confidence, and quality bands from PDFs (`pymupdf` + `pytesseract` fallback + `pdftotext` CLI) and images (`pytesseract` + optional OpenCV preprocessing).
-- **LLM Handoff (`copilot/llm_handoff.py`)**: Packages extracted claim fields, bill lines, OCR excerpts, policy wording, and deterministic `Decimal`-only rule-engine outputs for LLM settlement reasoning (`LLM_MODE=disabled` by default, or `LLM_MODE=ollama`).
+- **OCR Layer (`copilot/ocr.py`)**: Uses PyMuPDF first and preserves page/line/bounding-box provenance. Only low-text, form-like, table-heavy, or otherwise flagged pages are rendered and routed through the `Tier2Extractor` interface to Foundry vision; model output feeds existing deterministic extraction, never adjudication.
+- **LLM Handoff (`copilot/llm_handoff.py`)**: Sends only the completed deterministic decision, payable, deductions, fraud flags, and cited clauses for English/Hindi notice drafting and clause explanation. A validator rejects changed decisions, payable amounts, reason codes, or unsupported numeric claims.
 - **Multi-Agent Orchestrator (`copilot/agents/`)**:
   1. `ClaimAssessorAgent` — aggregates OCR text, detects `en` / `hi` (Devanagari) scripts, and extracts structured claim facts.
-  2. `PolicyCheckerAgent` — retrieves relevant EN/HI policy clauses via the offline TF-IDF `PolicyRetriever` (`copilot/agents/policy_rag.py`) and runs deterministic adjudication.
+  2. `PolicyCheckerAgent` — can retrieve section/page-bound policy chunks via hybrid TF-IDF + `text-embedding-3-small` `PolicyRetriever` (`copilot/agents/policy_rag.py`) and runs deterministic adjudication.
   3. `RiskAnalystAgent` — flags `total_mismatch`, `name_age_mismatch`, `impossible_dates`, `ocr_no_text`, and `low_ocr_confidence`.
   4. `CommunicationAgent` — drafts bilingual (`en` + `hi`) settlement / query notices.
 
@@ -193,9 +193,9 @@ The repository includes a local-first OCR layer, an LLM settlement handoff layer
 ### Access & API Keys Needed
 
 - **Current local-first setup (no API keys required):**
-  - Runs completely offline with `LLM_MODE=disabled` (default) or with a local Ollama instance (`LLM_MODE=ollama`, `LLM_BASE_URL=http://localhost:11434`, `LLM_MODEL=<model>`).
-  - For scanned PDFs/images, install the OCR extras (`pip install -e ".[ocr]"`) and ensure the `tesseract` binary (with `eng` and `hin` traineddata) is available on `PATH`.
-- **If you later switch to cloud multimodal AI (like `alisoliman/insurance-multi-agent`):**
-  - **Azure OpenAI**: `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, and your deployed model name (e.g., GPT-4o / GPT-4.1) — or **OpenAI**: `OPENAI_API_KEY`.
+  - Runs fully offline with Foundry unset. Configure `.env` to enable only the approved Azure deployments.
+  - Without Foundry credentials, clean digital PDFs still use PyMuPDF; scans and low-quality pages require officer review.
+- **Approved Microsoft Foundry integration:**
+  - Set `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_CHAT_DEPLOYMENT=gpt-4.1-mini`, and `AZURE_OPENAI_EMBEDDING_DEPLOYMENT=text-embedding-3-small`.
+  - No OpenAI public endpoint, Ollama, `gpt-4.1-nano`, `grok-4.3`, external search, or separate Document Intelligence resource is part of claim processing.
   - **GitHub push access**: Personal access token / SSH key (or authenticated Git credential manager) for `https://github.com/RK-YADAV/Starr_ClaimLens`.
-

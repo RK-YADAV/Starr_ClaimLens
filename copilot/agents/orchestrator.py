@@ -240,12 +240,9 @@ class ClaimLensOrchestrator:
                 else None
             )
             payload = build_settlement_payload(
-                claim_id=state.claim_id,
-                policy_number=state.policy_number,
-                facts=state.facts,
-                claim_documents=state.documents,
-                policy_document=policy_doc,
                 decision=state.decision,
+                policy_document=policy_doc,
+                fraud_flags=[flag["code"] for flag in state.risk_flags],
             )
             state.llm_handoff = hand_over_to_llm(payload, client=self.llm_client)
 

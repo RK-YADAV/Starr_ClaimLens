@@ -1,3 +1,4 @@
+from copilot.agents.chatbot import ClaimChatbotAgent
 from copilot.agents.orchestrator import (
     ClaimAssessorAgent,
     ClaimLensOrchestrator,
@@ -11,6 +12,7 @@ from copilot.agents.state import AgentTraceEntry, ClaimWorkflowState
 __all__ = [
     "AgentTraceEntry",
     "ClaimAssessorAgent",
+    "ClaimChatbotAgent",
     "ClaimLensOrchestrator",
     "ClaimWorkflowState",
     "CommunicationAgent",
