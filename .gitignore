@@ -12,7 +12,6 @@ htmlcov/
 /ui-preview-data/
 /build/
 /*.egg-info/
-/claims_index.json
 /gold_set_20.json
 /Code_Samples_Generated/
 /.vscode/
