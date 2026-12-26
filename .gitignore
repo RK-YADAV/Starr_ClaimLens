@@ -12,9 +12,7 @@ htmlcov/
 /ui-preview-data/
 /build/
 /*.egg-info/
-/claims/
 /claims_index.json
 /gold_set_20.json
 /Code_Samples_Generated/
 /.vscode/
-/policies/*.pdf
