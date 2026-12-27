@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from copilot import database, soap
 from copilot.document_diagnostics import _build_document_diagnostics
 from copilot.evaluate import _available_sum_insured, evaluate_claim
+from copilot.correctness_eval import evaluate_correctness
 from copilot import auth
 from copilot.agents.chatbot import ClaimChatbotAgent
 from copilot.agents.context import build_claim_context
@@ -50,7 +52,22 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Starr Health Claims Copilot",
     version="0.1.0",
-    description="Local-first, officer-reviewed claims recommendation MVP.",
+    description=(
+        "Local-first, officer-reviewed claims recommendation API. "
+        "Recommendations are advisory; claim actions require an authenticated officer."
+    ),
+    openapi_url="/openapi.json",
+    docs_url="/docs",
+    redoc_url="/redoc",
+    openapi_tags=[
+        {"name": "Authentication", "description": "Login, session, and user administration."},
+        {"name": "Health", "description": "Liveness and dependency readiness."},
+        {"name": "Evaluation", "description": "Optional evaluation intake and status endpoints."},
+        {"name": "Claims", "description": "Claim listing and evaluation operations."},
+        {"name": "Workbench", "description": "Authenticated officer claim review and actions."},
+        {"name": "Policies", "description": "Policy wording and policy administration."},
+        {"name": "Operations", "description": "Operational status and aggregate metrics."},
+    ],
     lifespan=lifespan,
 )
 
@@ -194,7 +211,7 @@ def _decimal_json_response(payload: Any, status_code: int = 200) -> Response:
     )
 
 
-@app.post("/auth/login")
+@app.post("/auth/login", tags=["Authentication"])
 def login(request: Request, credentials: LoginRequest, response: Response) -> dict[str, Any]:
     origin = request.headers.get("origin")
     if origin:
@@ -206,7 +223,7 @@ def login(request: Request, credentials: LoginRequest, response: Response) -> di
     return {"username": user["username"], "role": user["role"], "csrf_token": csrf_token}
 
 
-@app.post("/auth/logout")
+@app.post("/auth/logout", tags=["Authentication"])
 def logout(
     request: Request,
     response: Response,
@@ -219,7 +236,7 @@ def logout(
     return {"status": "logged_out"}
 
 
-@app.get("/auth/session")
+@app.get("/auth/session", tags=["Authentication"])
 def session_info(user: dict[str, str] = Depends(auth.current_user)) -> dict[str, str]:
     return {
         "username": user["username"],
@@ -228,7 +245,7 @@ def session_info(user: dict[str, str] = Depends(auth.current_user)) -> dict[str,
     }
 
 
-@app.post("/auth/users", status_code=201)
+@app.post("/auth/users", status_code=201, tags=["Authentication"])
 def create_user(
     request: Request,
     user_request: UserCreateRequest,
@@ -248,7 +265,7 @@ def create_user(
     return {"username": user_request.username, "role": user_request.role}
 
 
-@app.get("/healthz")
+@app.get("/healthz", tags=["Health"])
 def healthz() -> dict[str, Any]:
     try:
         db = database.connect()
@@ -269,7 +286,7 @@ def healthz() -> dict[str, Any]:
         raise HTTPException(503, "local dependencies are not ready")
 
 
-@app.get("/ops/readiness")
+@app.get("/ops/readiness", tags=["Health"])
 def readiness() -> dict[str, Any]:
     return {
         "worker": "in_process_single_worker",
@@ -280,7 +297,7 @@ def readiness() -> dict[str, Any]:
     }
 
 
-@app.post("/api/eval/claims", status_code=202)
+@app.post("/api/eval/claims", status_code=202, tags=["Evaluation"])
 def submit_eval_claim(request: EvalClaimRequest) -> JSONResponse:
     if not _eval_enabled():
         raise HTTPException(404, "not found")
@@ -329,7 +346,7 @@ def submit_eval_claim(request: EvalClaimRequest) -> JSONResponse:
     )
 
 
-@app.get("/api/eval/claims/{claim_id}/status")
+@app.get("/api/eval/claims/{claim_id}/status", tags=["Evaluation"])
 def eval_claim_status(claim_id: str) -> JSONResponse:
     if not _eval_enabled():
         raise HTTPException(404, "not found")
@@ -359,7 +376,7 @@ def eval_claim_status(claim_id: str) -> JSONResponse:
     return _decimal_json_response({"status": "ready", "result": result})
 
 
-@app.get("/api/claims")
+@app.get("/api/claims", tags=["Claims"])
 def list_claims(
     status: str | None = None,
     _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
@@ -378,6 +395,7 @@ def list_claims(
 
 
 def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
+    trace_started_ns = time.time_ns()
     claim = database.claim_record(claim_id)
     if not claim:
         raise HTTPException(404, "claim_not_found")
@@ -425,6 +443,7 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
             "sha256": d["sha256"],
             "classification": d["classification"],
             "page_count": d["page_count"],
+            "prompt_injection": d.get("prompt_injection"),
             "object_path": d["object_path"],
         }
         for d in documents
@@ -437,6 +456,9 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
         files=files_meta,
         network_status=(bool(claim["network_status"]) if claim.get("network_status") is not None else None),
         network_status_source=claim.get("network_status_source"),
+    )
+    details["correctness_evaluation"] = evaluate_correctness(
+        claim_id, result, details, trace_since_ns=trace_started_ns
     )
     facts_line_count = len(details.get("lines") or [])
     now = database.utcnow()
@@ -490,7 +512,7 @@ class ClaimChatRequest(BaseModel):
     language: Literal["auto", "en", "hi"] = "auto"
 
 
-@app.post("/workbench/claims/{claim_id}/chat")
+@app.post("/workbench/claims/{claim_id}/chat", tags=["Workbench"])
 def workbench_claim_chat(
     request: Request,
     claim_id: str,
@@ -511,16 +533,25 @@ def workbench_claim_chat(
         if str(exc).startswith("claim_not_found:"):
             raise HTTPException(404, "claim_not_found") from exc
         raise
-    reply = ClaimChatbotAgent().answer(
-        claim_context,
-        body.question,
-        history=[turn.model_dump() for turn in body.history],
-        language=body.language,
-    )
+    with claim_span("claim.ai.chat_correctness", claim_id) as span:
+        reply = ClaimChatbotAgent().answer(
+            claim_context,
+            body.question,
+            history=[turn.model_dump() for turn in body.history],
+            language=body.language,
+        )
+        correctness = reply.get("correctness") or {}
+        span.set_attribute("correctness.status", str(correctness.get("status") or "not_evaluated"))
+        span.set_attribute("correctness.validator", str(correctness.get("method") or "unknown"))
+        span.set_attribute("correctness.checks.total", len(correctness.get("checks") or []))
+        if correctness.get("status") == "passed":
+            span.set_attribute("correctness.checks.passed", len(correctness.get("checks") or []))
+        if correctness.get("llm_candidate"):
+            span.set_attribute("correctness.llm_candidate", str(correctness["llm_candidate"]))
     return {"claim_id": claim_id, **reply}
 
 
-@app.post("/workbench/claims/{claim_id}/generate-summary")
+@app.post("/workbench/claims/{claim_id}/generate-summary", tags=["Workbench"])
 def workbench_generate_claim_summary(
     request: Request,
     claim_id: str,
@@ -534,7 +565,20 @@ def workbench_generate_claim_summary(
     result = _result_from_row(row) or {}
     details = json.loads(row["details_json"]) if row.get("details_json") else {}
     payload = payload_from_claim(result, details)
-    handoff = hand_over_to_llm(payload)
+    with claim_span("claim.ai.summary_correctness", claim_id) as span:
+        handoff = hand_over_to_llm(payload)
+        llm_result = handoff.get("llm_result") or {}
+        span.set_attribute(
+            "correctness.status",
+            "passed" if llm_result.get("status") == "ok" else "failed" if llm_result.get("status") == "rejected" else "not_evaluated",
+        )
+        span.set_attribute("correctness.validator", "deterministic_adjudication_validator")
+        span.set_attribute("correctness.checks.total", 5)
+        if llm_result.get("status") == "ok":
+            span.set_attribute("correctness.checks.passed", 5)
+        elif llm_result.get("status") != "rejected":
+            span.set_attribute("correctness.checks.run", 0)
+        span.set_attribute("llm.status", str(llm_result.get("status") or "unknown"))
     details["adjudication_payload"] = payload.as_dict()
     details["llm_handoff"] = handoff
     db = database.connect()
@@ -565,10 +609,16 @@ def workbench_generate_claim_summary(
         "diagnostic": llm_result.get("diagnostic"),
         "model": llm_result.get("model"),
         "response": response,
+        "correctness": {
+            "status": "passed" if llm_result.get("status") == "ok" else "failed" if llm_result.get("status") == "rejected" else "not_evaluated",
+            "method": "deterministic_adjudication_validator",
+            "checks": ["decision_unchanged", "payable_amount_unchanged", "reason_codes_unchanged", "no_unsupported_numbers", "no_unsupported_reason_codes"],
+            "error": llm_result.get("error"),
+        },
     }
 
 
-@app.post("/workbench/claims/{claim_id}/reevaluate")
+@app.post("/workbench/claims/{claim_id}/reevaluate", tags=["Workbench"])
 def workbench_reevaluate_claim(
     request: Request,
     claim_id: str,
@@ -579,7 +629,7 @@ def workbench_reevaluate_claim(
     return _reevaluate_stored_claim(claim_id, user["username"])
 
 
-@app.post("/workbench/claims/{claim_id}/network-status")
+@app.post("/workbench/claims/{claim_id}/network-status", tags=["Workbench"])
 def workbench_set_network_status(
     request: Request,
     claim_id: str,
@@ -634,7 +684,7 @@ def workbench_set_network_status(
     return _reevaluate_stored_claim(claim_id, user["username"])
 
 
-@app.post("/workbench/claims/{claim_id}/files/upload")
+@app.post("/workbench/claims/{claim_id}/files/upload", tags=["Workbench"])
 async def workbench_add_claim_files(
     request: Request,
     claim_id: str,
@@ -704,7 +754,7 @@ async def workbench_add_claim_files(
     return res
 
 
-@app.post("/workbench/claims/{claim_id}/policy")
+@app.post("/workbench/claims/{claim_id}/policy", tags=["Workbench"])
 def workbench_update_claim_policy(
     request: Request,
     claim_id: str,
@@ -738,7 +788,7 @@ def workbench_update_claim_policy(
     return _reevaluate_stored_claim(claim_id, user["username"])
 
 
-@app.post("/workbench/policies/upload")
+@app.post("/workbench/policies/upload", tags=["Policies"])
 async def workbench_upload_policy(
     request: Request,
     file: UploadFile = File(...),
@@ -763,7 +813,7 @@ async def workbench_upload_policy(
     return JSONResponse(status_code=201, content={"id": target.stem, "filename": target.name})
 
 
-@app.get("/workbench/policies")
+@app.get("/workbench/policies", tags=["Policies"])
 def workbench_policies(
     _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
 ) -> list[dict[str, str]]:
@@ -776,7 +826,7 @@ def workbench_policies(
     ]
 
 
-@app.post("/workbench/claims/upload")
+@app.post("/workbench/claims/upload", tags=["Workbench"])
 async def workbench_upload_claim(
     request: Request,
     claim_id: str = Form(...),
@@ -928,7 +978,7 @@ async def workbench_upload_claim(
     return JSONResponse(status_code=201, content={"claim_id": clean_id, "status": "ready"})
 
 
-@app.get("/workbench/queue")
+@app.get("/workbench/queue", tags=["Workbench"])
 def workbench_queue(
     status: str | None = None,
     policy: str | None = None,
@@ -1028,7 +1078,7 @@ def workbench_queue(
         db.close()
 
 
-@app.get("/workbench/core/status")
+@app.get("/workbench/core/status", tags=["Workbench"])
 def workbench_core_status(
     _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
 ) -> dict[str, Any]:
@@ -1039,7 +1089,7 @@ def workbench_core_status(
     return summary
 
 
-@app.get("/workbench/claims/{claim_id}/trace")
+@app.get("/workbench/claims/{claim_id}/trace", tags=["Workbench"])
 def workbench_claim_trace(
     claim_id: str,
     _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
@@ -1050,7 +1100,7 @@ def workbench_claim_trace(
     return {"claim_id": claim_id, "spans": database.trace_for(claim_id)}
 
 
-@app.get("/workbench/claims/{claim_id}")
+@app.get("/workbench/claims/{claim_id}", tags=["Workbench"])
 def workbench_claim(
     claim_id: str,
     _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
@@ -1143,7 +1193,7 @@ def workbench_claim(
     })
 
 
-@app.post("/workbench/claims/{claim_id}/actions")
+@app.post("/workbench/claims/{claim_id}/actions", tags=["Workbench"])
 def workbench_action(
     request: Request,
     claim_id: str,
@@ -1372,7 +1422,7 @@ def workbench_action(
     return {"claim_id": claim_id, "action": action.action, "submission": submission}
 
 
-@app.get("/workbench/claims/{claim_id}/files/{file_id}")
+@app.get("/workbench/claims/{claim_id}/files/{file_id}", tags=["Workbench"])
 def workbench_file(
     claim_id: str,
     file_id: str,
@@ -1401,7 +1451,7 @@ def workbench_file(
     )
 
 
-@app.get("/workbench/claims/{claim_id}/policy-wording")
+@app.get("/workbench/claims/{claim_id}/policy-wording", tags=["Policies"])
 def workbench_policy_wording(
     claim_id: str,
     _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
@@ -1430,7 +1480,7 @@ def workbench_policy_wording(
     )
 
 
-@app.get("/workbench/claims/{claim_id}/reconciliation")
+@app.get("/workbench/claims/{claim_id}/reconciliation", tags=["Workbench"])
 def workbench_reconciliation(
     claim_id: str,
     _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
@@ -1441,7 +1491,7 @@ def workbench_reconciliation(
     return result or {"claim_id": claim_id, "status": "not_submitted"}
 
 
-@app.get("/workbench/metrics")
+@app.get("/workbench/metrics", tags=["Operations"])
 def workbench_metrics(
     _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
 ) -> dict[str, Any]:

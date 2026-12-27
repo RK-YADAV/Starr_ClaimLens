@@ -9,6 +9,23 @@ const citationLabel = citation => {
   return [citation.document, citation.page != null ? `p. ${citation.page}` : '', citation.section]
     .filter(Boolean).join(' · ') || citation.quote || '—';
 };
+function calculationRationale(step, allSteps, index) {
+  const input=step.inputs||{}, amount=step.output, billed=input.billed;
+  const rule=step.rule_id;
+  if(rule==='exclusion')return `Excluded line (${title(input.category||'bill item')}): billed ${money(billed)}; payable set to ${money(amount)} under the exclusion rule.`;
+  if(rule==='room_rent_proportion')return `Room entitlement adjustment: ${money(billed)} × ${(Number(input.ratio||0)*100).toFixed(2)}% = ${money(amount)}.`;
+  if(rule==='sub_limit')return `Sub-limit applied: eligible amount ${money(input.before_cap)} capped at ${money(input.cap)}; result ${money(amount)}.`;
+  if(rule==='waiting_period')return `Waiting-period rule applied: ${money(input.before_waiting)} reduced to ${money(amount)}.`;
+  if(rule==='copay')return `Co-pay of ${input.percent}% applied to ${money(input.allowed)}; result ${money(amount)}.`;
+  if(rule==='network_copay')return `Network co-pay adjustment applied to ${money(input.allowed)}; result ${money(amount)}.`;
+  if(rule==='sum_insured_cap')return `Available sum insured capped the eligible total from ${money(input.before_cap)} to ${money(amount)}.`;
+  if(rule==='line_payable'){
+    const prior=allSteps.slice(0,index).filter(item=>item.line_description===step.line_description&&item.rule_id!=='line_payable');
+    const adjustment=prior.length?` Adjustments recorded above: ${prior.map(item=>title(item.rule_id)).join(', ')}.`:' No line-level reduction was recorded.';
+    return `${title(input.category||'bill item')} line: billed ${money(billed)}; final payable ${money(amount)}.${adjustment}`;
+  }
+  return `${title(rule||'Policy rule')} applied to ${step.line_description||'this claim'}; result ${money(amount)}.`;
+}
 function ExecutiveText({text, claim, context}) {
   const fields=claim.result?.fields||{};
   const values=[fields.patient_name,fields.diagnosis,context.hospital,context.plan_name,context.procedure]
@@ -65,21 +82,47 @@ export default function Review({id,user,full,onFull,onChanged,onError}) {
   if(!claim)return <section className="panel"><Empty>Loading claim…</Empty></section>;
   const d=claim.details||{}, r=claim.result||{}, ctx=d.policy_context||{}, docs=claim.document_diagnostics||[], policy=d.policy||{};
   const fields=Object.entries(d.fields||{}), steps=d.calculation_steps||[], flags=d.flags||[];
+  const noticeEvaluation=d.llm_handoff?.llm_result||null;
+  const noticeEvaluationStatus=noticeEvaluation?.status==='ok'?'passed':noticeEvaluation?.status==='rejected'?'failed':'not_evaluated';
+  const noticeChecksRun=['ok','rejected'].includes(noticeEvaluation?.status)?5:0;
+  const correctnessJudge=d.correctness_evaluation||null;
   const scores=fields.map(([,f])=>f.confidence).filter(x=>typeof x==='number');
   const confidence=scores.length?Math.round(scores.reduce((a,b)=>a+b,0)/scores.length*100):null;
   const canEdit=editable(user)&&['ready','awaiting_resubmission'].includes(claim.status);
   const notice=claim.narrative?.notice?.[lang]?.paragraphs||[];
   const summary=<>
     {claim.narrative?.executive?.paragraphs?.length>0&&<div className="callout"><h3>Executive summary</h3>{claim.narrative.executive.paragraphs.map((p,i)=><p key={i}><ExecutiveText text={p} claim={claim} context={ctx}/></p>)}</div>}
+    <div className="callout">
+      <div className="section-head"><h3>Correctness evaluation</h3><Badge>{title(correctnessJudge?.status||'not_evaluated')}</Badge></div>
+      {correctnessJudge?.status==='evaluated'?<>
+        <p><strong>LLM judge score: {correctnessJudge.overall_score}/100 · {title(correctnessJudge.verdict)}</strong></p>
+        <DataTable headers={['Evaluation dimension','Score']} rows={[
+          ['Decision consistency',`${correctnessJudge.decision_consistency_score}/100`],
+          ['Evidence grounding',`${correctnessJudge.evidence_grounding_score}/100`],
+          ['System prompt adherence',`${correctnessJudge.system_prompt_adherence_score}/100`],
+        ]}/>
+        <small>Candidate assessed: {title(correctnessJudge.candidate_type)}</small>
+        {correctnessJudge.rationale&&<p>{correctnessJudge.rationale}</p>}
+        {correctnessJudge.issues?.length>0&&<ul>{correctnessJudge.issues.map((issue,i)=><li key={i}>{issue}</li>)}</ul>}
+        <p className="muted">Advisory model evaluation. It does not change the deterministic recommendation.</p>
+      </>:<p>LLM judge not evaluated: {correctnessJudge?.reason||'No judge result was recorded.'}</p>}
+      <details><summary>Deterministic notice validator: {title(noticeEvaluationStatus)}</summary>
+        {noticeEvaluationStatus==='passed'?<><p>{noticeChecksRun}/{noticeChecksRun} core notice checks passed.</p><ul>
+        <li>Decision matches the deterministic result</li>
+        <li>Payable amount matches the deterministic result</li>
+        <li>Reason codes match the deterministic result</li>
+        <li>No unsupported numeric claims</li>
+        <li>No unsupported reason codes</li>
+        </ul></>:<p>{noticeEvaluation?.error||'No validated AI notice was available.'}{noticeEvaluation?.diagnostic?` · provider: ${noticeEvaluation.diagnostic}`:''}</p>}
+      </details>
+    </div>
       {claim.status==='failed'&&<div className="error"><strong>Claim processing failed</strong><p>{claim.error_code||'PIPELINE_FAILED'}</p></div>}
       <h3>Decision reasons</h3>
     {(d.reason_codes||[]).length?<ul className="reason-list">{d.reason_codes.map(c=><li key={c}>{claim.reason_labels?.[c]||title(c)}</li>)}</ul>:<Empty>No reasons recorded.</Empty>}
     <h3>Calculation trail</h3>
-    <DataTable headers={['Rule / line','Amount','Policy wording'] } rows={steps.map((s,i)=>{
+    <DataTable headers={['Rule / line','Amount','Rationale','Policy citation'] } rows={steps.map((s,i)=>{
       const ref=s.clause_ref||{};
-      return [<div key={i}><strong>{s.line_description||title(s.rule_id)}</strong>
-        {s.inputs?.billed!=null&&<small>Billed {money(s.inputs.billed)}</small>}
-        {ref.quote&&<small className="clause-quote">“{ref.quote}”</small>}</div>,money(s.output),ref.section?<a href={fileUrl(policy.wording_url)+`#page=${ref.page||1}`} target="_blank" rel="noreferrer">Clause {ref.section} · p. {ref.page||1} · Open PDF</a>:citationLabel(ref)];
+      return [<div key={i}><strong>{s.line_description||title(s.rule_id)}</strong><small>{title(s.rule_id)}</small></div>,money(s.output),calculationRationale(s,steps,i),ref.section?<div><a href={fileUrl(policy.wording_url)+`#page=${ref.page||1}`} target="_blank" rel="noreferrer">Clause {ref.section} · p. {ref.page||1} · Open PDF</a>{ref.quote&&<details><summary>Quoted wording</summary><small className="clause-quote">“{ref.quote}”</small></details>}</div>:citationLabel(ref)];
     })}/>
   </>;
   const fieldPanel=<><h3>Extracted fields & confidence</h3>
@@ -89,6 +132,10 @@ export default function Review({id,user,full,onFull,onChanged,onError}) {
       <div className="section-head"><strong>{doc.doc_name}</strong><a href={fileUrl(doc.source_url)} target="_blank" rel="noreferrer">Open source ↗</a></div>
       <p className="muted">{title(doc.classification)} · {doc.doc_type} · {doc.page_count} page(s)</p>
       <div className="doc-meta"><span>{doc.extractor_used}</span><span>{doc.overall_score==null?'Not scored':Math.round(doc.overall_score*100)+'% confidence'}</span></div>
+      <div className={doc.prompt_injection?.status==='review'?'warning':'callout'}><strong>Prompt injection scan: {doc.prompt_injection?.status==='review'?'Review needed':'No indicators found'}</strong>
+        {doc.prompt_injection?.status==='review'&&<p>{doc.prompt_injection.findings.map(f=>`Page ${f.page}: ${f.codes.map(title).join(', ')}`).join(' · ')}. Treat the OCR as untrusted and verify the page.</p>}
+        <small>{doc.prompt_injection?.pages_scanned||0} page(s) scanned. This pattern check can miss indirect or unusual attacks.</small>
+      </div>
       <details><summary>Extraction diagnostics</summary><p>{doc.quality_rationale?.routing_reason}</p>
         <DataTable headers={['Page','Confidence']} rows={(doc.quality_rationale?.page_scores||[]).map(p=>[p.page,p.score==null?'Not scored':Math.round(p.score*100)+'%'])}/>
         <p>{doc.quality_rationale?.agent_recommendation}</p>
@@ -135,7 +182,7 @@ export default function Review({id,user,full,onFull,onChanged,onError}) {
           <p className="muted">Source: {title(claim.narrative?.generation_source)}</p>{notice.map((p,i)=><p key={i}>{p}</p>)}</>}
       </section>
       <section className="panel inline"><button className="secondary" disabled={busy} onClick={async()=>setReconciliation(await run('/reconciliation'))}>Core reconciliation</button>
-        <button className="secondary" disabled={busy} onClick={async()=>{const data=await run('/generate-summary');if(data)setSummaryStatus(data.status==='ok'?'Summary generated':[data.error,data.diagnostic?`provider: ${data.diagnostic}`:''].filter(Boolean).join(' · ')||'Summary unavailable');}}>Generate summary</button>
+        <button className="secondary" disabled={busy} onClick={async()=>{const data=await run('/generate-summary');if(data)setSummaryStatus(data.status==='ok'?`Summary generated · Correctness ${data.correctness?.status||'not evaluated'}`:[data.error,data.diagnostic?`provider: ${data.diagnostic}`:'',`Correctness ${data.correctness?.status||'not evaluated'}`].filter(Boolean).join(' · ')||'Summary unavailable');}}>Generate summary</button>
         {summaryStatus&&<span role="status">{summaryStatus}</span>}{reconciliation&&<pre>{JSON.stringify(reconciliation,null,2)}</pre>}</section>
       {actions}
       <section className="panel"><button className="secondary" onClick={()=>setChatOpen(!chatOpen)}>{chatOpen?'Close':'Ask'} Claim Copilot</button>
@@ -143,6 +190,7 @@ export default function Review({id,user,full,onFull,onChanged,onError}) {
           {chat.map((t,i)=><div className="chat" key={i}><strong>{t.q}</strong><p>{typeof t.a?.answer==='string'?t.a.answer:JSON.stringify(t.a?.answer||t.a)}</p>
             {t.a?.sections?.breakdown?.length>0&&<ul>{t.a.sections.breakdown.map((line,j)=><li key={j}>{typeof line==='string'?line:line.text||line.detail||JSON.stringify(line)}</li>)}</ul>}
             {t.a?.citations?.length>0&&<div className="inline">{t.a.citations.map((c,j)=><a key={j} href={c.file_id?fileUrl(claimPath(id)+'/files/'+c.file_id):undefined} target="_blank" rel="noreferrer">{c.label||c.filename||c.section||'Evidence'}{c.page?` · page ${c.page}`:''}</a>)}</div>}
+            <small>Correctness: {t.a?.correctness?.status||'not evaluated'} · {t.a?.correctness?.method||'—'}</small>
             <small>{t.a?.mode==='llm'?`${t.a.provider||'Microsoft Foundry'} · ${t.a.model||''}`:`Offline grounded · ${t.a?.fallback_reason||'local'}`}</small></div>)}
           <form className="inline" onSubmit={ask}><input value={question} onChange={e=>setQuestion(e.target.value)} placeholder="Ask about this claim" required/><button disabled={busy}>Send</button></form></>}</section>
     </>:<>
@@ -164,6 +212,11 @@ const traceNames={
   'claim.analysis':'Analyze claim',
   'claim.fact_extraction':'Extract claim facts',
   'claim.deterministic_adjudication':'Apply policy and calculate recommendation',
+  'claim.document.prompt_injection_scan':'Scan evidence for prompt injection',
+  'claim.ai.notice_validation':'Evaluate notice correctness',
+  'claim.ai.chat_correctness':'Evaluate chat correctness',
+  'claim.ai.summary_correctness':'Evaluate summary correctness',
+  'claim.ai.correctness_judge':'Score response with LLM judge',
 };
 function traceDurationMs(span){return Math.max(0,(span.end_time_ns-span.start_time_ns)/1e6);}
 function traceDuration(span){
@@ -181,6 +234,8 @@ function traceDetails(attrs={}){
   if(attrs['document.sha256_prefix'])parts.push(`SHA-256 ${attrs['document.sha256_prefix']}…`);
   if(attrs['document.classification'])parts.push(title(attrs['document.classification']));
   if(attrs['document.pages']!=null)parts.push(`${attrs['document.pages']} page(s)`);
+  if(attrs['document.ocr.confidence.scored']===true&&attrs['document.ocr.confidence']!=null)parts.push(`OCR confidence ${Math.round(attrs['document.ocr.confidence']*100)}%`);
+  else if(attrs['document.ocr.confidence.scored']===false)parts.push('OCR confidence not emitted by extractor');
   if(attrs['soap.operation'])parts.push(attrs['soap.operation']);
   if(attrs['soap.correlation_id'])parts.push(`Correlation ${attrs['soap.correlation_id']}`);
   if(attrs['soap.mode'])parts.push(attrs['soap.mode']==='mock'?'Mock SOAP':'Live SOAP');
@@ -196,6 +251,19 @@ function traceDetails(attrs={}){
   if(attrs['claim.decision'])parts.push(`Recommendation: ${title(attrs['claim.decision'])}`);
   if(attrs['claim.type'])parts.push(`Claim type: ${title(attrs['claim.type'])}`);
   if(attrs['claim.policy.version'])parts.push(`Policy version: ${attrs['claim.policy.version']}`);
+  if(attrs['guardrail.status'])parts.push(`Prompt injection scan: ${attrs['guardrail.status']}`);
+  if(attrs['guardrail.pages.scanned']!=null)parts.push(`${attrs['guardrail.pages.scanned']} page(s) scanned`);
+  if(attrs['guardrail.pages.flagged']!=null)parts.push(`${attrs['guardrail.pages.flagged']} page(s) flagged`);
+  if(attrs['correctness.status'])parts.push(`Correctness: ${attrs['correctness.status']}`);
+  if(attrs['correctness.validator'])parts.push(`Validator: ${attrs['correctness.validator']}`);
+  if(attrs['correctness.checks.passed']!=null&&attrs['correctness.checks.total']!=null)parts.push(`${attrs['correctness.checks.passed']}/${attrs['correctness.checks.total']} checks passed`);
+  else if(attrs['correctness.checks.run']===0&&attrs['correctness.checks.total']!=null)parts.push(`0/${attrs['correctness.checks.total']} checks run`);
+  if(attrs['correctness.llm_candidate'])parts.push(`AI candidate: ${attrs['correctness.llm_candidate']}`);
+  if(attrs['correctness.judge.status'])parts.push(`Judge: ${attrs['correctness.judge.status']}`);
+  if(attrs['correctness.judge.score']!=null)parts.push(`Judge score: ${attrs['correctness.judge.score']}/100`);
+  if(attrs['correctness.judge.verdict'])parts.push(`Judge verdict: ${title(attrs['correctness.judge.verdict'])}`);
+  if(attrs['correctness.judge.trace_spans']!=null)parts.push(`${attrs['correctness.judge.trace_spans']} trace spans supplied`);
+  if(attrs['llm.status'])parts.push(`AI status: ${attrs['llm.status']}`);
   if(attrs['error.code'])parts.push(`Stopped at: ${attrs['error.code']}`);
   return parts.join(' · ');
 }

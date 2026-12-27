@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 from copilot import database
+from copilot.guardrails import scan_document_pages
 
 def _build_document_diagnostics(
     claim_id: str,
@@ -34,6 +35,7 @@ def _build_document_diagnostics(
 
         from copilot.agents import sources as _ocr_src
         parsed_ocr_pages = _ocr_src.ocr_pages(text)
+        prompt_injection = f.get("prompt_injection") or scan_document_pages(parsed_ocr_pages)
         char_count = sum(len(page.text.strip()) for page in parsed_ocr_pages)
         chars_per_page = char_count / page_count
         stored_pages: list[dict[str, Any]] = []
@@ -163,6 +165,7 @@ def _build_document_diagnostics(
                 "impacted_fields": impacted,
                 "agent_recommendation": recommendation,
             },
+            "prompt_injection": prompt_injection,
         })
     return diagnostics
 

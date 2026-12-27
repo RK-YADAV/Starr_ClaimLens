@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added the OpenAPI 3 schema at `/openapi.json`, grouped endpoint tags, and Swagger UI/ReDoc pages. The production frontend proxy forwards those paths to the backend.
+- Added an advisory correctness judge after claim processing and re-evaluation, with an overall score and dimension scores in the claim view and trace. The judge does not change deterministic claim decisions.
+- Added per-page prompt-injection scan findings for uploaded evidence and trace metadata for scan status and available OCR confidence. Document text stays untrusted in AI prompts.
+- Improved calculation-trail rationales so each line explains its own rule and values, and expanded the README and architecture reference for local development and deployment.
+
 ## 2026-12-27 — Safety, policy versions, and SOAP integration
 
 - Improved OCR label handling, policy-card classification, common name/diagnosis repair, and exact duplicate-bill handling; missing support documents remain visible without automatically forcing query, while missing diagnosis still does.

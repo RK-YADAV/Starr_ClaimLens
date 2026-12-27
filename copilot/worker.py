@@ -6,6 +6,7 @@ import json
 import os
 import re
 import threading
+import time
 import uuid
 from datetime import date
 from pathlib import Path
@@ -13,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from copilot import database
 from copilot.evaluate import evaluate_claim
+from copilot.correctness_eval import evaluate_correctness
 from copilot.tracing import claim_span, set_span_error
 from copilot.ingestion import IntakeError, pinned_destination
 from copilot.pipeline import extract_document_with_ocr, ocr_storage_json, extraction_document
@@ -194,6 +196,7 @@ def process_claim(claim_id: str) -> None:
 
 
 def _process_claim(claim_id: str) -> None:
+    trace_started_ns = time.time_ns()
     claim = database.claim_record(claim_id)
     if not claim:
         return
@@ -302,6 +305,7 @@ def _process_claim(claim_id: str) -> None:
             "sha256": row["sha256"],
             "classification": document["classification"],
             "page_count": row["page_count"],
+            "prompt_injection": document.get("prompt_injection"),
             "object_path": row["object_path"],
         }
         for row, document in zip(document_rows, documents)
@@ -314,6 +318,9 @@ def _process_claim(claim_id: str) -> None:
         files=files,
         network_status=(bool(claim["network_status"]) if claim.get("network_status") is not None else None),
         network_status_source=claim.get("network_status_source"),
+    )
+    details["correctness_evaluation"] = evaluate_correctness(
+        claim_id, result, details, trace_since_ns=trace_started_ns
     )
     page_quality = [{"file_id": doc["file_id"], **quality, "handling": "auto"}
                     for doc in documents for quality in doc.get("page_quality", [])]
