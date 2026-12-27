@@ -1,0 +1,305 @@
+[
+ {
+  "claim_id": "CLM001",
+  "decision": "approve",
+  "payable_amount": 51300,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "5.1"
+  ],
+  "patient_name": "Geeta Menon",
+  "admission_date": "2026-11-21",
+  "discharge_date": "2026-11-27",
+  "diagnosis": "Dengue fever",
+  "total_billed": 51950
+ },
+ {
+  "claim_id": "CLM002",
+  "decision": "partial",
+  "payable_amount": 29900,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "5.1"
+  ],
+  "patient_name": "Dinesh Naidu",
+  "admission_date": "2026-10-02",
+  "discharge_date": "2026-10-04",
+  "diagnosis": "Pneumonia",
+  "total_billed": 32900
+ },
+ {
+  "claim_id": "CLM003",
+  "decision": "partial",
+  "payable_amount": 83767,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "4.1",
+   "4.2",
+   "5.1"
+  ],
+  "patient_name": "Venkat Pillai",
+  "admission_date": "2026-11-21",
+  "discharge_date": "2026-11-27",
+  "diagnosis": "Dengue fever",
+  "total_billed": 139300
+ },
+ {
+  "claim_id": "CLM004",
+  "decision": "approve",
+  "payable_amount": 35700,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "5.1"
+  ],
+  "patient_name": "Lalitha Bhatt",
+  "admission_date": "2026-10-04",
+  "discharge_date": "2026-10-07",
+  "diagnosis": "Typhoid fever",
+  "total_billed": 35950
+ },
+ {
+  "claim_id": "CLM005",
+  "decision": "partial",
+  "payable_amount": 33733,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "4.1",
+   "4.2",
+   "5.1"
+  ],
+  "patient_name": "Mohan Joshi",
+  "admission_date": "2026-10-04",
+  "discharge_date": "2026-10-07",
+  "diagnosis": "Pneumonia",
+  "total_billed": 53200
+ },
+ {
+  "claim_id": "CLM006",
+  "decision": "approve",
+  "payable_amount": 84400,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "5.1"
+  ],
+  "patient_name": "Anita Iyer",
+  "admission_date": "2026-11-05",
+  "discharge_date": "2026-11-07",
+  "diagnosis": "Acute appendicitis",
+  "total_billed": 85600
+ },
+ {
+  "claim_id": "CLM007",
+  "decision": "approve",
+  "payable_amount": 83900,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "5.1"
+  ],
+  "patient_name": "Naveen Iyer",
+  "admission_date": "2026-10-14",
+  "discharge_date": "2026-10-20",
+  "diagnosis": "Pneumonia",
+  "total_billed": 84900
+ },
+ {
+  "claim_id": "CLM008",
+  "decision": "query",
+  "payable_amount": 43743,
+  "reason": "Bill total does not match its line items (clause 7.4); Payable as per policy",
+  "policy_clauses": [
+   "4.1",
+   "4.2",
+   "5.1"
+  ],
+  "patient_name": "Arvind Rao",
+  "admission_date": "2026-11-17",
+  "discharge_date": "2026-11-22",
+  "diagnosis": "Dengue fever",
+  "total_billed": 57250
+ },
+ {
+  "claim_id": "CLM009",
+  "decision": "partial",
+  "payable_amount": 100080,
+  "reason": "Co-pay 20% (clause 6.1)",
+  "policy_clauses": [
+   "5.1",
+   "6.1"
+  ],
+  "patient_name": "Arvind Chauhan",
+  "admission_date": "2026-10-22",
+  "discharge_date": "2026-10-28",
+  "diagnosis": "Fracture of radius",
+  "total_billed": 125700
+ },
+ {
+  "claim_id": "CLM010",
+  "decision": "partial",
+  "payable_amount": 44145,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "4.1",
+   "4.2",
+   "5.1"
+  ],
+  "patient_name": "Anita Das",
+  "admission_date": "2026-10-14",
+  "discharge_date": "2026-10-18",
+  "diagnosis": "Typhoid fever",
+  "total_billed": 68100
+ },
+ {
+  "claim_id": "CLM011",
+  "decision": "approve",
+  "payable_amount": 114500,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "5.1"
+  ],
+  "patient_name": "Shobha Kulkarni",
+  "admission_date": "2026-10-25",
+  "discharge_date": "2026-10-28",
+  "diagnosis": "Acute appendicitis",
+  "total_billed": 114750
+ },
+ {
+  "claim_id": "CLM012",
+  "decision": "partial",
+  "payable_amount": 40000,
+  "reason": "Cataract sub-limit INR 40,000 (clause 4.3)",
+  "policy_clauses": [
+   "4.3",
+   "5.1"
+  ],
+  "patient_name": "Prakash Bhatt",
+  "admission_date": "2026-10-08",
+  "discharge_date": "2026-10-09",
+  "diagnosis": "Cataract",
+  "total_billed": 107800
+ },
+ {
+  "claim_id": "CLM013",
+  "decision": "partial",
+  "payable_amount": 24000,
+  "reason": "Cataract sub-limit INR 30,000 (clause 4.3); Co-pay 20% (clause 6.1)",
+  "policy_clauses": [
+   "4.3",
+   "5.1",
+   "6.1"
+  ],
+  "patient_name": "Naveen Joshi",
+  "admission_date": "2026-11-15",
+  "discharge_date": "2026-11-16",
+  "diagnosis": "Cataract",
+  "total_billed": 84500
+ },
+ {
+  "claim_id": "CLM014",
+  "decision": "partial",
+  "payable_amount": 56080,
+  "reason": "Co-pay 20% (clause 6.1)",
+  "policy_clauses": [
+   "5.1",
+   "6.1"
+  ],
+  "patient_name": "Geeta Saxena",
+  "admission_date": "2026-11-21",
+  "discharge_date": "2026-11-27",
+  "diagnosis": "Pneumonia",
+  "total_billed": 70500
+ },
+ {
+  "claim_id": "CLM015",
+  "decision": "partial",
+  "payable_amount": 59845,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "4.1",
+   "4.2",
+   "5.1"
+  ],
+  "patient_name": "Kavita Saxena",
+  "admission_date": "2026-11-24",
+  "discharge_date": "2026-11-28",
+  "diagnosis": "Dengue fever",
+  "total_billed": 97000
+ },
+ {
+  "claim_id": "CLM016",
+  "decision": "query",
+  "payable_amount": 40000,
+  "reason": "Discharge date before admission date on documents (clause 7.4); Cataract sub-limit INR 40,000 (clause 4.3)",
+  "policy_clauses": [
+   "4.1",
+   "4.2",
+   "4.3",
+   "5.1"
+  ],
+  "patient_name": "Anita Bhatt",
+  "admission_date": "2026-10-16",
+  "discharge_date": "2026-10-17",
+  "diagnosis": "Cataract",
+  "total_billed": 139250
+ },
+ {
+  "claim_id": "CLM017",
+  "decision": "approve",
+  "payable_amount": 131400,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "5.1"
+  ],
+  "patient_name": "Prakash Saxena",
+  "admission_date": "2026-10-31",
+  "discharge_date": "2026-11-03",
+  "diagnosis": "Fracture of radius",
+  "total_billed": 133450
+ },
+ {
+  "claim_id": "CLM018",
+  "decision": "partial",
+  "payable_amount": 24000,
+  "reason": "Cataract sub-limit INR 30,000 (clause 4.3); Co-pay 20% (clause 6.1)",
+  "policy_clauses": [
+   "4.3",
+   "5.1",
+   "6.1"
+  ],
+  "patient_name": "Lalitha Joshi",
+  "admission_date": "2026-11-19",
+  "discharge_date": "2026-11-20",
+  "diagnosis": "Cataract",
+  "total_billed": 110300
+ },
+ {
+  "claim_id": "CLM019",
+  "decision": "partial",
+  "payable_amount": 33522,
+  "reason": "Payable as per policy",
+  "policy_clauses": [
+   "4.1",
+   "4.2",
+   "5.1"
+  ],
+  "patient_name": "Anita Joshi",
+  "admission_date": "2026-11-15",
+  "discharge_date": "2026-11-17",
+  "diagnosis": "Pneumonia",
+  "total_billed": 45150
+ },
+ {
+  "claim_id": "CLM020",
+  "decision": "partial",
+  "payable_amount": 35000,
+  "reason": "Cataract sub-limit INR 35,000 (clause 4.3)",
+  "policy_clauses": [
+   "4.3",
+   "5.1"
+  ],
+  "patient_name": "Naveen Das",
+  "admission_date": "2026-11-02",
+  "discharge_date": "2026-11-03",
+  "diagnosis": "Cataract",
+  "total_billed": 97000
+ }
+]
