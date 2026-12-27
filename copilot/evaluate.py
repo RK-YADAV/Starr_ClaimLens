@@ -16,6 +16,7 @@ from copilot.plan_rules import adjudicate_plan, plan_for_name
 from copilot.policy import policy_for_number
 from copilot.rules import adjudicate
 from copilot.structured import extract_claim, parse_date, parse_money, age_on
+from copilot.tracing import claim_span
 from copilot.validators import run_validators
 
 
@@ -624,18 +625,38 @@ def evaluate_claim(
     record_fingerprints: bool = True,
     network_status: bool | None = None,
     network_status_source: str | None = None,
+    continue_from_intake: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], Decision]:
-    facts, details, reasons = extract_claim_facts(documents, hashes)
-    return evaluate_extracted_claim(
+    with claim_span(
+        "claim.analysis",
         claim_id,
-        policy_number,
-        documents,
-        hashes,
-        facts,
-        details,
-        reasons,
-        files=files,
-        record_fingerprints=record_fingerprints,
-        network_status=network_status,
-        network_status_source=network_status_source,
-    )
+        attributes={"claim.documents.count": len(documents)},
+        continue_from_intake=continue_from_intake,
+    ):
+        with claim_span(
+            "claim.fact_extraction",
+            claim_id,
+            attributes={"claim.documents.count": len(documents)},
+        ) as span:
+            facts, details, reasons = extract_claim_facts(documents, hashes)
+            span.set_attribute("claim.fields.extracted", len(facts.fields))
+            span.set_attribute("claim.extraction.issues", len(reasons))
+        with claim_span("claim.deterministic_adjudication", claim_id) as span:
+            result = evaluate_extracted_claim(
+                claim_id,
+                policy_number,
+                documents,
+                hashes,
+                facts,
+                details,
+                reasons,
+                files=files,
+                record_fingerprints=record_fingerprints,
+                network_status=network_status,
+                network_status_source=network_status_source,
+            )
+            span.set_attribute("claim.decision", result[0].get("decision", "unknown"))
+            span.set_attribute("claim.type", result[0].get("claim_type", "unknown"))
+            if result[0].get("policy_version"):
+                span.set_attribute("claim.policy.version", str(result[0]["policy_version"]))
+            return result

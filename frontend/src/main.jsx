@@ -72,7 +72,7 @@ function Queue({claims,selected,onSelect,filter,choose}) {
     </div>
     <div className="table-wrap"><table><thead><tr><th>Claim & patient</th><th>Treatment</th><th>Recommendation</th><th>Signals</th><th>Status</th></tr></thead>
       <tbody>{rows.map(c=><tr key={c.claim_id} className={selected===c.claim_id?'selected':''} onClick={()=>onSelect(c.claim_id)}>
-        <td><button className="link" onClick={()=>onSelect(c.claim_id)}>{c.claim_id}</button><strong className="claim-patient">{c.patient_name||'Patient unavailable'}</strong><small><strong className="claim-age">Age {c.member_age??'unknown'}</strong></small><small>{c.policy_number}</small></td>
+        <td><div className="claim-identity"><button className="link" onClick={()=>onSelect(c.claim_id)}>{c.claim_id}</button><span> - </span><strong className="claim-patient">{c.patient_name||'Patient unavailable'}</strong></div><small><strong className="claim-age">Age {c.member_age??'unknown'}</strong></small><small>{c.policy_number}</small></td>
         <td><strong className="claim-treatment">{c.diagnosis||'Treatment unavailable'}</strong><small>{c.hospital||''}</small></td><td><Badge value={c.decision}/><small>{money(c.payable_amount)}</small></td>
         <td>{c.flag_count?<span className="badge needs_review">{c.flag_count} flag(s)</span>:<span className="muted">—</span>}{c.is_stuck&&<small>Stuck</small>}</td>
         <td><Badge value={c.status}/></td></tr>)}</tbody></table>{!rows.length&&<Empty>No claims match this view.</Empty>}</div>

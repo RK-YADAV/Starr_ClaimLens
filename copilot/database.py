@@ -90,6 +90,25 @@ def init_db() -> None:
                 CREATE TRIGGER IF NOT EXISTS audit_no_delete
                     BEFORE DELETE ON audit_events
                     BEGIN SELECT RAISE(ABORT, 'audit_events is append-only'); END;
+                CREATE TABLE IF NOT EXISTS claim_trace_spans (
+                    span_id TEXT PRIMARY KEY,
+                    claim_id TEXT NOT NULL,
+                    trace_id TEXT NOT NULL,
+                    parent_span_id TEXT,
+                    name TEXT NOT NULL,
+                    start_time_ns INTEGER NOT NULL,
+                    end_time_ns INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    attributes_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS claim_trace_order
+                    ON claim_trace_spans(claim_id, start_time_ns);
+                CREATE TABLE IF NOT EXISTS claim_trace_context (
+                    claim_id TEXT PRIMARY KEY,
+                    trace_id TEXT NOT NULL,
+                    span_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS soap_submissions (
                     idempotency_key TEXT PRIMARY KEY,
                     claim_id TEXT NOT NULL,
@@ -232,6 +251,29 @@ def audit_for(claim_id: str) -> list[dict[str, Any]]:
             {**dict(row), "payload": json.loads(row["payload_json"])}
             for row in db.execute(
                 "SELECT * FROM audit_events WHERE claim_id = ? ORDER BY event_id",
+                (claim_id,),
+            )
+        ]
+    finally:
+        db.close()
+
+
+def trace_for(claim_id: str) -> list[dict[str, Any]]:
+    db = connect()
+    try:
+        return [
+            {
+                **{key: row[key] for key in (
+                    "span_id", "trace_id", "parent_span_id", "name",
+                    "start_time_ns", "end_time_ns", "status",
+                )},
+                "attributes": json.loads(row["attributes_json"]),
+            }
+            for row in db.execute(
+                """SELECT span_id, trace_id, parent_span_id, name,
+                          start_time_ns, end_time_ns, status, attributes_json
+                   FROM claim_trace_spans WHERE claim_id = ?
+                   ORDER BY start_time_ns, end_time_ns""",
                 (claim_id,),
             )
         ]

@@ -32,6 +32,7 @@ from copilot.models import FIELD_NAMES
 from copilot.pipeline import extract_document_with_ocr, ocr_storage_json, extraction_document
 from copilot import narrative, soap
 from copilot.worker import start_worker, stop_worker
+from copilot.tracing import claim_span, set_claim_trace_parent, shutdown_tracing
 
 
 @asynccontextmanager
@@ -43,6 +44,7 @@ async def lifespan(_app: FastAPI):
     yield
     soap.stop_integration()
     stop_worker()
+    shutdown_tracing()
 
 
 app = FastAPI(
@@ -283,34 +285,40 @@ def submit_eval_claim(request: EvalClaimRequest) -> JSONResponse:
     if not _eval_enabled():
         raise HTTPException(404, "not found")
     database.init_db()
-    now = database.utcnow()
-    db = database.connect()
-    try:
-        db.execute(
-            """INSERT INTO claims(
-                claim_id, policy_number, file_urls, status, network_status,
-                network_status_source, created_at, updated_at
-            ) VALUES (?, ?, ?, 'queued', ?, 'test_hook', ?, ?)""",
-            (
-                request.claim_id,
-                request.policy_number,
-                json.dumps(request.files),
-                int(request.network),
-                now,
-                now,
-            ),
-        )
-        db.commit()
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(409, "claim_id_already_exists") from exc
-    finally:
-        db.close()
-    database.append_audit(
+    with claim_span(
+        "claim.api.intake",
         request.claim_id,
-        "evaluation_intake",
-        "claim_queued",
-        {"file_count": len(request.files), "policy_number": request.policy_number},
-    )
+        attributes={"claim.files.count": len(request.files), "claim.network": request.network},
+    ) as span:
+        now = database.utcnow()
+        db = database.connect()
+        try:
+            db.execute(
+                """INSERT INTO claims(
+                    claim_id, policy_number, file_urls, status, network_status,
+                    network_status_source, created_at, updated_at
+                ) VALUES (?, ?, ?, 'queued', ?, 'test_hook', ?, ?)""",
+                (
+                    request.claim_id,
+                    request.policy_number,
+                    json.dumps(request.files),
+                    int(request.network),
+                    now,
+                    now,
+                ),
+            )
+            db.commit()
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, "claim_id_already_exists") from exc
+        finally:
+            db.close()
+        database.append_audit(
+            request.claim_id,
+            "evaluation_intake",
+            "claim_queued",
+            {"file_count": len(request.files), "policy_number": request.policy_number},
+        )
+        set_claim_trace_parent(request.claim_id, span)
     return JSONResponse(
         status_code=202,
         content={
@@ -790,6 +798,12 @@ async def workbench_upload_claim(
     max_bytes = int(os.getenv("MAX_FILE_BYTES", "25000000"))
     root = Path(os.getenv("DATA_DIR", "data")).resolve() / "objects" / clean_id
     root.mkdir(parents=True, exist_ok=True)
+    with claim_span(
+        "claim.api.manual_upload",
+        clean_id,
+        attributes={"claim.files.count": len(files)},
+    ) as intake_span:
+        set_claim_trace_parent(clean_id, intake_span)
     now = database.utcnow()
     db = database.connect()
     try:
@@ -829,7 +843,15 @@ async def workbench_upload_claim(
                 if data.startswith(b"\x89PNG\r\n\x1a\n")
                 else "image/jpeg"
             )
-            ocr_doc, classification = extract_document_with_ocr(final_path)
+            with claim_span(
+                "claim.document.extract_ocr",
+                clean_id,
+                attributes={"document.index": len(documents) + 1, "document.media_type": media_type},
+                continue_from_intake=True,
+            ) as trace_span:
+                ocr_doc, classification = extract_document_with_ocr(final_path)
+                trace_span.set_attribute("document.classification", str(classification))
+                trace_span.set_attribute("document.pages", len(ocr_doc.pages))
             db.execute(
                 """INSERT INTO stored_files(
                     file_id, claim_id, filename, object_path, sha256, media_type,
@@ -872,7 +894,14 @@ async def workbench_upload_claim(
         }
         for d in documents
     ]
-    result, details, decision = evaluate_claim(clean_id, clean_policy, documents, hashes, files=files_meta)
+    result, details, decision = evaluate_claim(
+        clean_id,
+        clean_policy,
+        documents,
+        hashes,
+        files=files_meta,
+        continue_from_intake=True,
+    )
     db = database.connect()
     try:
         db.execute(
@@ -1008,6 +1037,16 @@ def workbench_core_status(
     summary["accepted"] = summary.get("accepted", 0)
     summary["failed"] = summary.get("failed", 0) + summary.get("discrepancies", 0)
     return summary
+
+
+@app.get("/workbench/claims/{claim_id}/trace")
+def workbench_claim_trace(
+    claim_id: str,
+    _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
+) -> dict[str, Any]:
+    if not database.claim_record(claim_id):
+        raise HTTPException(404, "claim_not_found")
+    return {"claim_id": claim_id, "spans": database.trace_for(claim_id)}
 
 
 @app.get("/workbench/claims/{claim_id}")

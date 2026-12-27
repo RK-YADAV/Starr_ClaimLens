@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 
 from copilot import database
 from copilot.evaluate import evaluate_claim
+from copilot.tracing import claim_span, set_span_error
 from copilot.ingestion import IntakeError, pinned_destination
 from copilot.pipeline import extract_document_with_ocr, ocr_storage_json, extraction_document
 
@@ -180,6 +181,19 @@ def _date_flags(fields: dict, file_ids: list[str]) -> list[dict]:
 
 
 def process_claim(claim_id: str) -> None:
+    with claim_span(
+        "claim.worker.process",
+        claim_id,
+        continue_from_intake=True,
+    ) as span:
+        try:
+            _process_claim(claim_id)
+        except Exception as exc:
+            set_span_error(span, type(exc).__name__)
+            raise
+
+
+def _process_claim(claim_id: str) -> None:
     claim = database.claim_record(claim_id)
     if not claim:
         return
@@ -195,10 +209,17 @@ def process_claim(claim_id: str) -> None:
             safe_name = _safe_filename(url, index)
             temporary = root / f"{uuid.uuid4().hex}-{safe_name}"
             try:
-                media_type, file_hash = _download(url, temporary)
-            except Exception:
+                with claim_span(
+                    "claim.document.download",
+                    claim_id,
+                    attributes={"document.index": index},
+                ) as span:
+                    media_type, file_hash = _download(url, temporary)
+                    span.set_attribute("document.media_type", media_type)
+            except Exception as exc:
                 temporary.unlink(missing_ok=True)
-                raise
+                # The outer worker span records the failure without request URLs or file contents.
+                raise exc
             if file_hash in seen_hashes:
                 temporary.unlink(missing_ok=True)
                 continue
@@ -214,7 +235,14 @@ def process_claim(claim_id: str) -> None:
                 file_id = uuid.uuid4().hex
                 final_path = root / f"{file_id}-{safe_name}"
                 temporary.replace(final_path)
-                ocr_document, classification = extract_document_with_ocr(final_path)
+                with claim_span(
+                    "claim.document.extract_ocr",
+                    claim_id,
+                    attributes={"document.index": index, "document.media_type": media_type},
+                ) as span:
+                    ocr_document, classification = extract_document_with_ocr(final_path)
+                    span.set_attribute("document.classification", str(classification))
+                    span.set_attribute("document.pages", len(ocr_document.page_tuples))
                 pages = ocr_document.page_tuples
                 stored_text = ocr_storage_json(ocr_document)
                 db.execute(

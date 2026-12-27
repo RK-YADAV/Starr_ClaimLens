@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useState} from 'react';
 import {api, post, claimPath, fileUrl} from './api';
 import {money, title, editable, senior, Badge, DataTable, Empty} from './ui';
 
-const tabs = [['overview','Overview & audit'],['sources','Source docs & OCR'],['lines','Bill lines'],['policy','Policy backing'],['notice','Notice EN / HI']];
+const tabs = [['overview','Overview & audit'],['sources','Source docs & OCR'],['lines','Bill lines'],['policy','Policy backing'],['notice','Notice EN / HI'],['trace','Analysis trace']];
 const citationLabel = citation => {
   if (typeof citation === 'string' || typeof citation === 'number') return String(citation);
   if (!citation || typeof citation !== 'object') return '—';
@@ -25,15 +25,18 @@ function ExecutiveText({text, claim, context}) {
 }
 export default function Review({id,user,full,onFull,onChanged,onError}) {
   const [claim,setClaim]=useState(null), [tab,setTab]=useState('overview'), [busy,setBusy]=useState(false);
+  const [traceSpans,setTraceSpans]=useState([]);
   const [action,setAction]=useState('query'), [reason,setReason]=useState(''), [override,setOverride]=useState('approve'), [amount,setAmount]=useState('');
   const [lang,setLang]=useState('en'), [chat,setChat]=useState([]), [question,setQuestion]=useState(''), [chatOpen,setChatOpen]=useState(false);
   const [reconciliation,setReconciliation]=useState(null), [summaryStatus,setSummaryStatus]=useState('');
   const load=useCallback(async()=>setClaim(await api(claimPath(id))),[id]);
+  const loadTrace=useCallback(async()=>setTraceSpans((await api(claimPath(id)+'/trace')).spans||[]),[id]);
   useEffect(()=>{load().catch(e=>onError(e.message));},[load,onError]);
+  useEffect(()=>{loadTrace().catch(()=>{});},[loadTrace]);
   useEffect(()=>{
-    const timer=setInterval(()=>load().catch(()=>{}),15000);
+    const timer=setInterval(()=>{load().catch(()=>{});loadTrace().catch(()=>{});},5000);
     return ()=>clearInterval(timer);
-  },[load]);
+  },[load,loadTrace]);
   async function run(path,body={}) {
     setBusy(true);
     try {
@@ -127,6 +130,7 @@ export default function Review({id,user,full,onFull,onChanged,onError}) {
         {tab==='sources'&&sourcePanel}
         {tab==='lines'&&<><h3>Itemized bill lines</h3><DataTable headers={['Description','Category','Amount']} rows={(d.lines||[]).map(l=>[l.description,title(l.category),money(l.amount)])}/><p className="muted">Stated total {money(r.fields?.total_billed)}</p></>}
         {tab==='policy'&&policyPanel}
+        {tab==='trace'&&<TraceView spans={traceSpans}/>}
         {tab==='notice'&&<><div className="inline"><button className={lang==='en'?'':'secondary'} onClick={()=>setLang('en')}>English</button><button className={lang==='hi'?'':'secondary'} onClick={()=>setLang('hi')}>हिंदी</button></div>
           <p className="muted">Source: {title(claim.narrative?.generation_source)}</p>{notice.map((p,i)=><p key={i}>{p}</p>)}</>}
       </section>
@@ -146,6 +150,60 @@ export default function Review({id,user,full,onFull,onChanged,onError}) {
       <section className="panel tab-content">{tab==='overview'?summary:tab==='sources'?sourcePanel:policyPanel}</section>
     </>}
   </div>;
+}
+const traceNames={
+  'claim.api.intake':'Claim received by API',
+  'claim.api.manual_upload':'Claim uploaded by officer',
+  'claim.worker.process':'Worker processing',
+  'claim.document.download':'Retrieve source document',
+  'claim.document.extract_ocr':'Read and classify document',
+  'claim.analysis':'Analyze claim',
+  'claim.fact_extraction':'Extract claim facts',
+  'claim.deterministic_adjudication':'Apply policy and calculate recommendation',
+};
+function traceDurationMs(span){return Math.max(0,(span.end_time_ns-span.start_time_ns)/1e6);}
+function traceDuration(span){
+  const ms=traceDurationMs(span);
+  return ms<1000?`${Math.round(ms)} ms`:ms<60000?`${(ms/1000).toFixed(1)} sec`:`${(ms/60000).toFixed(1)} min`;
+}
+function traceDetails(attrs={}){
+  const parts=[];
+  if(attrs['claim.files.count']!=null)parts.push(`${attrs['claim.files.count']} file(s) submitted`);
+  if(attrs['claim.network']!=null)parts.push(attrs['claim.network']?'Network hospital':'Non-network hospital');
+  if(attrs['document.index']!=null)parts.push(`Document ${attrs['document.index']}`);
+  if(attrs['document.classification'])parts.push(title(attrs['document.classification']));
+  if(attrs['document.pages']!=null)parts.push(`${attrs['document.pages']} page(s)`);
+  if(attrs['claim.fields.extracted']!=null)parts.push(`${attrs['claim.fields.extracted']} fields extracted`);
+  if(attrs['claim.extraction.issues']!=null)parts.push(`${attrs['claim.extraction.issues']} extraction issue(s)`);
+  if(attrs['claim.decision'])parts.push(`Recommendation: ${title(attrs['claim.decision'])}`);
+  if(attrs['claim.type'])parts.push(`Claim type: ${title(attrs['claim.type'])}`);
+  if(attrs['claim.policy.version'])parts.push(`Policy version: ${attrs['claim.policy.version']}`);
+  if(attrs['error.code'])parts.push(`Stopped at: ${attrs['error.code']}`);
+  return parts.join(' · ');
+}
+function TraceView({spans}){
+  if(!spans.length)return <><h3>How the analysis ran</h3><p className="muted">No trace has been recorded for this analysis. Re-evaluate the claim to capture its processing steps.</p></>;
+  const sorted=[...spans].sort((a,b)=>a.start_time_ns-b.start_time_ns);
+  const byId=new Map(sorted.map(span=>[span.span_id,span]));
+  const depthOf=span=>{
+    let depth=0,parent=span.parent_span_id;
+    const seen=new Set();
+    while(parent&&byId.has(parent)&&!seen.has(parent)&&depth<5){
+      seen.add(parent);depth++;parent=byId.get(parent).parent_span_id;
+    }
+    return depth;
+  };
+  return <section className="trace-panel"><div className="section-head"><div><h3>How the analysis ran</h3><p className="muted">OpenTelemetry spans show the steps, order and time spent.</p></div><span className="badge">{sorted.length} steps</span></div>
+    <ol className="trace-list">{sorted.map(span=>{
+      const detail=traceDetails(span.attributes),failed=span.status==='error';
+      const duration=traceDurationMs(span);
+      return <li key={span.span_id} className={`trace-step ${failed?'error':'ok'}`} style={{'--trace-depth':depthOf(span)}}>
+        <span className="trace-marker" aria-hidden="true"/><div className="trace-copy"><div className="section-head"><strong>{traceNames[span.name]||title(span.name.replaceAll('.','_'))}</strong><span className={`trace-status ${failed?'error':'ok'}`}>{failed?'Issue':'Complete'} · {traceDuration(span)}</span></div>
+          {detail&&<small>{detail}</small>}<div className="trace-bar"><i style={{width:`${Math.max(4,Math.min(100,duration/100))}%`}}/></div>
+        </div>
+      </li>;
+    })}</ol>
+  </section>;
 }
 function Field({name,field,claimId,canEdit,busy,run}) {
   const [value,setValue]=useState(String(field.value??''));

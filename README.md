@@ -43,6 +43,7 @@ This repository contains a local-first, officer-assistance prototype for the sup
 - `pypdfium2` extracts embedded PDF text and renders pages; local RapidOCR runs before optional `gpt-4.1-mini` vision on weak pages. Claim extraction and policy adjudication remain separate.
 - Section/page-preserving policy chunks and hybrid TF-IDF + optional Foundry vector retrieval using `text-embedding-3-small`.
 - Ready claims retain an immutable adjudication payload (decision, payable, deductions, reasons, fraud flags, and exact citations) in protected workbench details. Post-adjudication summaries/notices are generated and validated with `gpt-4.1-mini` when configured; otherwise the workbench labels its deterministic template fallback.
+- Full claim review includes a persisted OpenTelemetry trace timeline for API intake, document retrieval/OCR, fact extraction, and deterministic adjudication. Trace spans are stored in the local SQLite database and expose operational counts and outcome labels without document contents or source URLs.
 - Append-only SQLite audit events, queue/detail/metrics APIs, basic local review UI, and a local **simulated** core adapter with idempotent submissions and reconciliation status.
 - Docker Compose and native Python run modes. Runtime code does not import, read, or compare against `gold_set_20.json`.
 
@@ -190,6 +191,7 @@ Sessions expire after 30 minutes idle or 8 hours absolute; a new login invalidat
 
 - `GET /healthz`, `GET /ops/readiness`
 - `GET /workbench/queue`, `GET /workbench/claims/{id}`, `GET /workbench/metrics`
+- `GET /workbench/claims/{id}/trace` returns the authenticated claim's ordered OpenTelemetry spans.
 - `POST /workbench/claims/{id}/actions` with `approve`, `reject`, `query`, `override`, `request_resubmission`, `accept_field`, or `correct_field`.
 - `GET /workbench/claims/{id}/reconciliation`
 
