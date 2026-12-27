@@ -106,11 +106,9 @@ def test_eval_hook_disabled_and_duplicate_conflict(tmp_path, monkeypatch):
 
     with TestClient(main.app, base_url="http://testserver") as client:
         root_page = client.get("/")
-        index_page = client.get("/index.html")
         assert root_page.status_code == 200
-        assert index_page.status_code == 200
-        assert "Starr Claims Copilot" in root_page.text
-        assert "Starr Claims Copilot" in index_page.text
+        assert root_page.json()["service"] == "ClaimLens API"
+        assert client.get("/docs").status_code == 200
         assert client.post(
             "/api/eval/claims",
             json={
@@ -164,11 +162,8 @@ def test_workbench_actions_field_correction_and_resubmission(tmp_path, monkeypat
         claim_view = client.get("/workbench/claims/WB-1")
         assert claim_view.status_code == 200
         assert claim_view.json()["narrative"]["generation_source"] == "python_template"
-        full_view = client.get("/workbench/claims/WB-1/view")
-        assert full_view.status_code == 200
-        assert "EXECUTIVE SUMMARY (template-generated)" in full_view.text
-        assert "Not scored" in full_view.text
-        assert "Decimal" not in full_view.text
+        assert claim_view.json()["narrative"]["executive"]["paragraphs"]
+        assert "Decimal" not in claim_view.text
         chat = client.post(
             "/workbench/claims/WB-1/chat",
             headers={"X-CSRF-Token": csrf},
@@ -226,10 +221,8 @@ def test_workbench_actions_field_correction_and_resubmission(tmp_path, monkeypat
         assert llm_claim["narrative"]["executive"]["paragraphs"] == [
             "LLM summary for WB-1."
         ]
-        llm_view = client.get("/workbench/claims/WB-1/view")
-        assert "EXECUTIVE SUMMARY (gpt-4.1-mini)" in llm_view.text
-        assert "LLM summary for WB-1." in llm_view.text
-        assert "LLM Draft Notice (EN / HI)" in llm_view.text
+        assert llm_claim["narrative"]["notice"]["en"]["paragraphs"]
+        assert llm_claim["narrative"]["notice"]["hi"]["paragraphs"]
 
         assert client.post(
             "/workbench/claims/WB-1/actions",
@@ -297,10 +290,9 @@ def test_workbench_can_set_unknown_network_status_and_reevaluate(tmp_path, monke
             db.commit()
         finally:
             db.close()
-        page = client.get("/workbench/claims/WB-NETWORK/view")
-        assert "Claim type:</strong> Inpatient" in page.text
-        assert "Network status:</strong> Unknown" in page.text
-        assert "Starr City Hospital" in page.text
+        page = client.get("/workbench/claims/WB-NETWORK").json()
+        assert page["details"]["policy_context"]["hospital"] == "Starr City Hospital"
+        assert page["details"]["policy_context"].get("network_status") is None
 
         updated = client.post(
             "/workbench/claims/WB-NETWORK/network-status",

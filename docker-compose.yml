@@ -1,4 +1,13 @@
 services:
+  frontend:
+    build: ./frontend
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+
   app:
     image: starr-claims-copilot:local
     build: .
@@ -12,7 +21,15 @@ services:
       EVAL_FILE_ALLOWED_HOSTS: 127.0.0.1,localhost
       EVAL_FILE_INTERNAL_BASE_URL: http://file-server:8765
       EVAL_FILE_INTERNAL_ALLOWED_HOSTS: file-server
-      SOAP_MODE: mock
+      SOAP_MODE: ${SOAP_MODE:-mock}
+      SOAP_ENDPOINT: ${SOAP_ENDPOINT:-https://d1zpa9eaxy19y4.cloudfront.net/core}
+      SOAP_USERNAME: ${SOAP_USERNAME:-}
+      SOAP_PASSWORD: ${SOAP_PASSWORD:-}
+      SOAP_TIMEOUT_SECONDS: ${SOAP_TIMEOUT_SECONDS:-15}
+      SOAP_MAX_ATTEMPTS: ${SOAP_MAX_ATTEMPTS:-3}
+      SOAP_BACKOFF_SECONDS: ${SOAP_BACKOFF_SECONDS:-0.5}
+      SOAP_SIMULATED_CORE: ${SOAP_SIMULATED_CORE:-false}
+      SOAP_POLL_SECONDS: ${SOAP_POLL_SECONDS:-10}
       AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
       AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
       AZURE_OPENAI_CHAT_DEPLOYMENT: ${AZURE_OPENAI_CHAT_DEPLOYMENT:-gpt-4.1-mini}
@@ -41,7 +58,6 @@ services:
 
   file-server:
     image: starr-claims-copilot:local
-    build: .
     command: ["python", "scripts/serve_eval_files.py", "--root", "/pack/claims", "--host", "0.0.0.0", "--port", "8765"]
     ports:
       - "127.0.0.1:8765:8765"

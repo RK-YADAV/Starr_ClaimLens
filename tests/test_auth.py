@@ -82,7 +82,7 @@ def test_workbench_auth_roles_csrf_and_sessions(tmp_path, monkeypatch):
             headers={"X-Role": "admin"},
         ).status_code == 401
         assert client.get(
-            "/workbench/claims/AUTH-CLAIM-1/view",
+            "/workbench/claims/AUTH-CLAIM-1",
             headers={"X-Role": "admin"},
         ).status_code == 401
         assert client.get(

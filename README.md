@@ -1,10 +1,44 @@
 # Starr ClaimLens — local claims copilot MVP
 
+## React frontend and FastAPI backend
+
+The workbench lives in `frontend/` and the Python API lives in `copilot/`. React calls the API through a same-origin proxy at `/backend`, preserving the session cookie and CSRF protection. The API exposes its OpenAPI documentation at `/docs`.
+
+### Local development
+
+Start the backend from the repository root in one PowerShell terminal.
+
+```powershell
+python -m uvicorn copilot.main:app --host 127.0.0.1 --port 8000
+```
+
+Start the frontend in a second terminal with Node.js 22 installed.
+
+```powershell
+Set-Location frontend
+npm.cmd ci
+npm.cmd run dev
+```
+
+Open http://127.0.0.1:5173. Set `CLAIMLENS_API_URL` before starting Vite if the API uses another address. For local HTTP development, set `SESSION_COOKIE_SECURE=false` in the backend environment if your browser does not accept the secure cookie on localhost. Use HTTPS and secure cookies in deployed environments. Configure the existing admin bootstrap settings before signing in to a new database.
+
+### Docker
+
+```powershell
+docker compose up --build
+```
+
+Open http://127.0.0.1:3000. The frontend container serves the React build and proxies API requests to the `app` service. Set `FRONTEND_PORT` to change the published frontend port. Configure TLS at the deployment boundary and keep secure cookies enabled outside local HTTP development.
+
+The former server-rendered workbench is available only when `CLAIMLENS_LEGACY_UI=true` is set on the backend. It is intended for compatibility during migration.
+
+
 This repository contains a local-first, officer-assistance prototype for the supplied synthetic claim pack. It accepts a bundle asynchronously, stores original files on the local filesystem, attempts deterministic local extraction, and returns a traceable recommendation. It is not a claims settlement authority and does not issue payments.
 
 ## What works today
 
 - FastAPI service with durable SQLite queue/state, async worker, health/readiness endpoints, and the opt-in `POST /api/eval/claims` / status contract.
+- Separate React/Vite officer workbench with queue dashboard, split claim review, OCR/source diagnostics, itemized bills, policy citations, bilingual notices, audit history, SOAP status, uploads, and officer actions. FastAPI remains the API and permission boundary.
 - Strict local-file URL allowlist, redirect rejection, DNS checks and pinned IP fetch, 25 MB per-file limit, PDF/JPEG/PNG signature validation, and local file storage.
 - `pypdfium2` extracts embedded PDF text and renders pages; local RapidOCR runs before optional `gpt-4.1-mini` vision on weak pages. Claim extraction and policy adjudication remain separate.
 - Section/page-preserving policy chunks and hybrid TF-IDF + optional Foundry vector retrieval using `text-embedding-3-small`.
