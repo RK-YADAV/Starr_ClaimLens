@@ -347,6 +347,44 @@ def hand_over_to_llm(
         }
     try:
         result = client.complete(messages)
+    except httpx.ConnectError:
+        result = {"status": "unavailable", "error": "LLM_CONNECTION_FAILED"}
+    except httpx.TimeoutException:
+        result = {"status": "unavailable", "error": "LLM_REQUEST_TIMEOUT"}
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        error = (
+            "LLM_AUTH_FAILED"
+            if status in {401, 403}
+            else "LLM_ENDPOINT_NOT_FOUND"
+            if status == 404
+            else "LLM_RATE_LIMITED"
+            if status == 429
+            else "LLM_SERVICE_ERROR"
+            if status >= 500
+            else "LLM_REQUEST_REJECTED"
+        )
+        provider_code = None
+        try:
+            error_body = exc.response.json().get("error", {})
+            if isinstance(error_body, dict):
+                candidate = error_body.get("code") or error_body.get("type")
+                parameter = error_body.get("param")
+                if isinstance(candidate, str) and re.fullmatch(
+                    r"[A-Za-z0-9_.-]{1,64}", candidate
+                ):
+                    provider_code = candidate
+                    if isinstance(parameter, str) and re.fullmatch(
+                        r"[A-Za-z0-9_.-]{1,64}", parameter
+                    ):
+                        provider_code = f"{provider_code}:{parameter}"
+        except (ValueError, AttributeError):
+            pass
+        result = {
+            "status": "unavailable",
+            "error": f"{error}_HTTP_{status}",
+            **({"diagnostic": provider_code} if provider_code else {}),
+        }
     except httpx.HTTPError:
         result = {"status": "unavailable", "error": "LLM_REQUEST_FAILED"}
     except (ValueError, json.JSONDecodeError):

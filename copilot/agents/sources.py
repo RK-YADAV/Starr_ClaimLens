@@ -102,6 +102,10 @@ _REASON_LABELS: dict[str, str] = {
     "UNCITED_CLAUSE:coverage": "Coverage clause citation is missing",
     "UNCITED_POLICY_RULE:room_rent": "Room rent clause citation is missing",
     "UNCITED_POLICY_RULE:copay": "Co-pay clause citation is missing",
+    "CLAIM_TYPE_INPATIENT": "Claim type: inpatient",
+    "CLAIM_TYPE_DAYCARE": "Claim type: day-care",
+    "NETWORK_COPAY_TOTAL_CAP_APPLIED": "Combined co-pay was capped at the policy maximum",
+    "POLICY_VERSION_UNRESOLVED:admission_date": "Policy version can't be selected because the admission date is unavailable",
 }
 
 
@@ -138,7 +142,15 @@ class NarrativeView:
 def _policy_rule_rows(details: dict[str, Any]) -> list[dict[str, Any]]:
     policy_context = details.get("policy_context") or {}
     policy_info = details.get("policy") or {}
-    plan = plan_for_name(str(policy_context.get("plan_name") or policy_info.get("plan") or ""))
+    admission_date = policy_context.get("admission_date") or (details.get("fields", {}).get("admission_date") or {}).get("value")
+    plan = (
+        None
+        if policy_info.get("version_error")
+        else plan_for_name(
+            str(policy_context.get("plan_name") or policy_info.get("plan") or ""),
+            admission_date=admission_date,
+        )
+    )
     steps = details.get("calculation_steps") or []
     reason_codes = [str(code) for code in details.get("reason_codes") or []]
     citations = {
@@ -183,6 +195,17 @@ def _policy_rule_rows(details: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
 
+    claim_type = str(policy_context.get("claim_type") or "inpatient")
+    if claim_type == "daycare":
+        add_row(
+            "claim_type",
+            "Claim type",
+            "Day-care treatment; room-rent capping and proportionate room deduction are skipped when the selected policy version includes the M7 day-care rule."
+            if plan is not None and plan.day_care_enabled
+            else "Day-care evidence was identified; the selected historical policy version remains in force.",
+            plan.day_care_clause.section if plan is not None and plan.day_care_enabled and plan.day_care_clause else None,
+        )
+
     room_steps = [s for s in steps if s.get("rule_id") == "room_rent_proportion"]
     if room_steps:
         first = room_steps[0]
@@ -204,7 +227,7 @@ def _policy_rule_rows(details: dict[str, Any]) -> list[dict[str, Any]]:
         if linked:
             detail += f" Linked lines: {linked}."
         add_row("room", "Room rent", detail, step=first)
-    elif plan is not None:
+    elif plan is not None and not (plan.day_care_enabled and claim_type == "daycare"):
         room_rate = _dec(policy_context.get("room_rate_per_day"))
         sum_insured = _dec(policy_context.get("sum_insured"))
         is_icu = str(policy_context.get("room_type") or "").casefold() == "icu"
@@ -266,6 +289,7 @@ def _policy_rule_rows(details: dict[str, Any]) -> list[dict[str, Any]]:
         )
 
     copays = [s for s in steps if s.get("rule_id") == "copay"]
+    network_copays = [s for s in steps if s.get("rule_id") == "network_copay"]
     if copays:
         first = copays[0]
         inputs = first.get("inputs") or {}
@@ -278,7 +302,7 @@ def _policy_rule_rows(details: dict[str, Any]) -> list[dict[str, Any]]:
             f"{inputs.get('percent')}% of allowed charges ({inr(base)} base; {inr(withheld)} withheld).",
             step=first,
         )
-    elif plan is not None:
+    elif plan is not None and not network_copays:
         status = (
             "Eligibility pending because member age is unavailable."
             if "POLICY_CONTEXT_UNAVAILABLE:copay_age" in reason_codes
@@ -289,6 +313,14 @@ def _policy_rule_rows(details: dict[str, Any]) -> list[dict[str, Any]]:
             "Co-pay",
             f"{plan.copay_percent}% co-pay. {status}",
             plan.copay_clause.section if plan.copay_clause else None,
+        )
+    for step in network_copays:
+        inputs = step.get("inputs") or {}
+        add_row(
+            "network_copay",
+            "Network co-pay",
+            f"Non-network request {inputs.get('requested_percent')}%; {inputs.get('applied_percent_points')} percentage points applied after age co-pay ({inputs.get('age_percent')}%), total {inputs.get('total_copay_percent')}% under the {inputs.get('total_cap_percent')}% cap.",
+            step=step,
         )
 
     if plan is not None:
@@ -522,6 +554,7 @@ def line_rows(details: dict[str, Any]) -> list[LineRow]:
             "waiting_period",
             "sub_limit",
             "copay",
+            "network_copay",
         }:
             sec = (st.get("clause_ref") or {}).get("section") or ""
             input_key = {
@@ -530,6 +563,7 @@ def line_rows(details: dict[str, Any]) -> list[LineRow]:
                 "waiting_period": "before_waiting",
                 "sub_limit": "before_cap",
                 "copay": "allowed",
+                "network_copay": "before_network_copay",
             }[rid]
             in_b = _dec((st.get("inputs") or {}).get(input_key)) or Decimal("0.00")
             cut_amt = (in_b - out).quantize(CENT, rounding=ROUND_HALF_UP)
@@ -599,7 +633,7 @@ def waterfall(details: dict[str, Any], result: dict[str, Any]) -> list[Waterfall
 
     sums: dict[str, Decimal] = {}
     secs: dict[str, str] = {}
-    in_keys = {"exclusion": "billed", "room_rent_proportion": "billed", "waiting_period": "before_waiting", "sub_limit": "before_cap", "copay": "allowed"}
+    in_keys = {"exclusion": "billed", "room_rent_proportion": "billed", "waiting_period": "before_waiting", "sub_limit": "before_cap", "copay": "allowed", "network_copay": "before_network_copay"}
     for st in steps:
         rid = str(st.get("rule_id") or "")
         ik = in_keys.get(rid)
@@ -619,6 +653,7 @@ def waterfall(details: dict[str, Any], result: dict[str, Any]) -> list[Waterfall
         ("waiting_period", "Waiting period"),
         ("sub_limit", "Sub-limit cap"),
         ("copay", "Co-pay"),
+        ("network_copay", "Non-network co-pay"),
     ):
         if rid in sums:
             sec = secs.get(rid, "")

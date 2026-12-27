@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlsplit
 from copilot import database
 from copilot.evaluate import evaluate_claim
 from copilot.ingestion import IntakeError, pinned_destination
-from copilot.pipeline import extract_document_with_ocr
+from copilot.pipeline import extract_document_with_ocr, ocr_storage_json, extraction_document
 
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", "25000000"))
 DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT_SECONDS", "10"))
@@ -126,18 +126,20 @@ def _read_stored_file(row: dict) -> dict:
             raise ValueError("stored document page data is invalid")
         pages = [(item["page"], item["text"]) for item in page_records]
         provenance = [item.get("line_provenance", []) for item in page_records]
+        stored_pages = page_records
         classification = row["classification"]
     else:
         ocr_document, classification = extract_document_with_ocr(path)
         pages = ocr_document.page_tuples
         provenance = [page.line_provenance for page in ocr_document.pages]
+        stored_pages = [page.as_dict() for page in ocr_document.pages]
+        stored_text = ocr_storage_json(ocr_document)
     return {
         "file_id": row["file_id"],
         "filename": row["filename"],
         "sha256": row["sha256"],
         "classification": classification,
-        "pages": pages,
-        "page_provenance": provenance,
+        **extraction_document(row, stored_pages, classification),
     }
 
 
@@ -214,21 +216,7 @@ def process_claim(claim_id: str) -> None:
                 temporary.replace(final_path)
                 ocr_document, classification = extract_document_with_ocr(final_path)
                 pages = ocr_document.page_tuples
-                stored_text = json.dumps(
-                    {
-                        "pages": [
-                            {
-                                "page": page.page,
-                                "text": page.text,
-                                "method": page.method,
-                                "confidence": page.confidence,
-                                "line_provenance": page.line_provenance,
-                            }
-                            for page in ocr_document.pages
-                        ]
-                    },
-                    ensure_ascii=False,
-                )
+                stored_text = ocr_storage_json(ocr_document)
                 db.execute(
                     """INSERT INTO stored_files(
                         file_id, claim_id, filename, object_path, sha256, media_type,
@@ -292,19 +280,11 @@ def process_claim(claim_id: str) -> None:
         documents,
         hashes,
         files=files,
+        network_status=(bool(claim["network_status"]) if claim.get("network_status") is not None else None),
+        network_status_source=claim.get("network_status_source"),
     )
-    # These scores are unavailable when the local render/OCR stack is absent.
-    page_quality = [
-        {
-            "file_id": row["file_id"],
-            "page": page_number,
-            "score": None,
-            "band": "unscored",
-            "handling": "officer_review",
-        }
-        for row in document_rows
-        for page_number in range(1, max(1, row["page_count"]) + 1)
-    ]
+    page_quality = [{"file_id": doc["file_id"], **quality, "handling": "auto"}
+                    for doc in documents for quality in doc.get("page_quality", [])]
     details["page_quality"] = page_quality
     db = database.connect()
     try:

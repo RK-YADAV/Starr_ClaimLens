@@ -145,6 +145,7 @@ def test_eval_runner_uses_only_intake_and_returned_status_url(tmp_path, monkeypa
                         "total_billed": 100,
                     },
                     "fraud_flags": [],
+                    "claim_type": "inpatient",
                 },
             },
         )

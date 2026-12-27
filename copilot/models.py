@@ -41,13 +41,15 @@ class FieldValue:
 @dataclass
 class BillLine:
     description: str
-    amount: Decimal
+    amount: Decimal | None
     category: str = "unclassified"
     evidence: Evidence | None = None
     confidence: float | None = None
     review_required: bool = True
 
     def __post_init__(self) -> None:
+        if self.amount is None:
+            return
         if not isinstance(self.amount, Decimal) or not self.amount.is_finite():
             raise TypeError("bill line amount must be a finite Decimal")
         if self.amount < 0:

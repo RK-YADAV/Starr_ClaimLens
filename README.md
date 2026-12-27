@@ -12,7 +12,7 @@ This repository contains a local-first, officer-assistance prototype for the sup
 - Append-only SQLite audit events, queue/detail/metrics APIs, basic local review UI, and a local **simulated** core adapter with idempotent submissions and reconciliation status.
 - Docker Compose and native Python run modes. Runtime code does not import, read, or compare against `gold_set_20.json`.
 
-The app returns `query` with a null payable only when evidence or policy context is insufficient to support a defensible amount. A query may include a numeric provisional payable when the calculation is supported but a separate conflict or review reason requires officer attention; the API preserves that amount. The supplied `claims_index.json` is at the repository root, is a top-level list of 60 entries with `claim_id`, `policy_number`, and relative `files`, covering `CLM001` through `CLM060`. It contains no mapping from those policy numbers to Smart/Family/Senior product, and the required member age, sum insured, and policy start date are not part of the intake contract. Smart limits and some waiting/co-pay rules need those member facts. Runtime therefore does not infer a product from the number or use gold outcomes as a lookup. The deterministic engine supports cited, operator-supplied fixed room-rent limits, proportionate deductions, exclusions, sublimits, and co-pay. Complete reviewed policy profiles/member lookups before enabling monetary recommendations.
+The app returns `query` when evidence or policy context is insufficient to support a defensible amount. A query may include a numeric provisional payable when the calculation is supported but a separate conflict or review reason requires officer attention. Policy versions are selected by admission date from `policies/registry.yaml`: v1 remains effective through 2026-12-31, and v2 applies from 2027-01-01. The v2 deterministic rules implement day-care classification and network co-pay with citations. Claims missing an admission date do not silently use the newest rules; they query for policy-version review. The supplied claims index does not map policy numbers to Smart/Family/Senior product, and does not provide all member facts, so product and monetary recommendation gaps still require operator/core-system context.
 
 The supplied one-page policy PDFs were inspected locally for the eventual policy-profile work: Smart Health states normal/ICU room limits of 1%/2% of sum insured, a ₹40,000-per-eye cataract sub-limit, and 10% co-pay from age 61; Family Floater states ₹6,000/₹12,000 room limits, ₹35,000 cataract limit, and no co-pay; Senior Care states ₹5,000/₹10,000 room limits, ₹30,000 cataract limit, and 20% co-pay. All three include a 30-day initial wait and 24-month specified-condition wait. These source facts are not yet active runtime rules because the member/product mapping and policy dates/age/sum insured are unavailable.
 
@@ -40,6 +40,8 @@ uvicorn copilot.main:app --host 127.0.0.1 --port 8000
 
 For a local container demo, copy `.env.example` to `.env`, set a unique `ADMIN_BOOTSTRAP_PASSWORD` of at least 12 characters for the first run, enable `EVAL_HOOK_ENABLED=true` only while evaluating, then run `docker compose up --build`. The API listens at `http://127.0.0.1:8000`; the file server listens at `http://127.0.0.1:8765` and serves only `claims/<claim_id>/<filename>`. Stop with `docker compose down`. `docker compose down -v` deletes the local SQLite volume; back up any data first. The claim pack file server is loopback-published and the app only accepts its configured origin.
 
+The native app loads both Azure OpenAI and SOAP settings from the ignored local `.env` file. The SOAP sandbox uses `SOAP_MODE=http` and `https://d1zpa9eaxy19y4.cloudfront.net/core`; keep its username and password in `.env` and restart the API after changing settings. Docker excludes local env files, so pass `AZURE_OPENAI_*` and `SOAP_*` through the deployment secret mechanism when running the container.
+
 ## Build and export the deployment image
 
 The Dockerfile builds the API runtime image `starr-claims-copilot:local`. It contains the Python service and local OCR binaries/language data, runs as a non-root user, includes a health check, and excludes claim packs, gold answers, tests, reports, and local secrets from its build context. SQLite and uploaded documents are stored under `/data`; mount persistent storage there. The image defaults to `SOAP_MODE=mock`; Foundry calls remain disabled until their endpoint, key, and approved deployment names are explicitly configured.
@@ -58,7 +60,7 @@ docker run --rm -p 127.0.0.1:8000:8000 -v starr-claims-data:/data `
 
 In another terminal, confirm readiness with `curl http://127.0.0.1:8000/healthz` (or `Invoke-WebRequest` in PowerShell). Stop the container with Ctrl+C. For an offline/on-prem transfer, export the built image with `docker save -o starr-claims-copilot.tar starr-claims-copilot:local`; transfer the archive through the approved channel, then run `docker load -i starr-claims-copilot.tar` on the deployment host. Rebuild and re-export after source or dependency changes; the `.tar` is a generated deployment artifact and should not be committed.
 
-For managed deployment, use a unique image tag/release ID instead of `local`, mount a protected persistent volume at `/data`, inject the first-admin password via the deployment secret mechanism, and place the service behind an HTTPS reverse proxy. Keep the host port loopback-bound unless a reviewed TLS/network policy explicitly requires otherwise. Do not set `SOAP_MODE=external` or enable an external LLM until the real endpoints, India data-residency controls, credentials, WSDL/operation mapping, and security review are supplied. Docker image packaging does not make the current MVP production-ready; the limitations below still apply.
+For managed deployment, use a unique image tag/release ID instead of `local`, mount a protected persistent volume at `/data`, inject the first-admin password and SOAP credentials via the deployment secret mechanism, and place the service behind an HTTPS reverse proxy. Keep the host port loopback-bound unless a reviewed TLS/network policy explicitly requires otherwise. Confirm the sandbox's data handling and operation contract before using it with real claims. Docker image packaging does not make the current MVP production-ready; the limitations below still apply.
 
 ## Evaluation hook
 
@@ -73,7 +75,23 @@ Enable `EVAL_HOOK_ENABLED=true` only for an authorized local evaluation. Submit:
 }
 ```
 
-Poll the absolute `status_url` returned by the API (local route: `GET /api/eval/claims/{claim_id}/status`). `ready` includes exactly `decision`, `payable_amount`, `fields`, and `fraud_flags`; non-ready results do not leak partial extraction. A query is a completed recommendation and may include a numeric provisional payable. The eval flag array is restricted to the four contract values; internal `tamper_or_quality`/quality diagnostics remain workbench-only. For Compose, external requests use `127.0.0.1:8765`; the worker maps that explicitly allowlisted origin to the private Compose `file-server` service.
+Poll the absolute `status_url` returned by the API (local route: `GET /api/eval/claims/{claim_id}/status`). `ready` includes exactly `decision`, `payable_amount`, `fields`, `fraud_flags`, and `claim_type`; non-ready results do not leak partial extraction. A query is a completed recommendation and may include a numeric provisional payable. The eval flag array is restricted to the four contract values; internal `tamper_or_quality`/quality diagnostics remain workbench-only. For Compose, external requests use `127.0.0.1:8765`; the worker maps that explicitly allowlisted origin to the private Compose `file-server` service.
+
+## M7 policy rollout and evaluation
+
+M7 rules are selected by admission date, so already queued claims retain the rule version for their admission date when their worker evaluates them. Claims with a known admission date before 2027-01-01 resolve to v1; claims from 2027-01-01 resolve to v2. A missing or invalid admission date is sent to officer query instead of guessing a version. Day-care is detected from “day care”/“day-care” in the discharge summary or same-day admission and discharge. Its type appears in the workbench and decision reasons. V2 skips room-rent proportionate deduction for day-care claims, while keeping the other configured deductions. The non-network 15% co-pay is applied after other deductions and age co-pay, with a 30% total cap. If network status is unknown, the officer can set it in the workbench and re-run adjudication.
+
+Five synthetic M7 regression cases were evaluated against v1 and the date-selected rules. All five matched their expected v2 result (5/5); this isolates the rule changes from the golden pack’s incomplete member/product mappings.
+
+| Case | Date-selected rules | Payable before | Payable after |
+| --- | --- | ---: | ---: |
+| Day-care skips room proportion | Smart v1 → v2 | ₹4,000 | ₹20,000 |
+| Senior non-network, combined cap | Senior v1 → v2 | ₹40,000 | ₹35,000 |
+| Day-care plus Smart non-network | Smart v1 → v2 | ₹45,000 | ₹37,500 |
+| Cutoff: 2026-12-31 | Senior v1 → v1 | ₹40,000 | ₹40,000 |
+| Cutoff: 2027-01-01 | Senior v1 → v2 | ₹40,000 | ₹35,000 |
+
+The 20-claim golden eval was rerun with LLM calls disabled and local OCR. Historical baseline `verify2-20261224` and this run both reached 20 ready, 0 failed, and 0 request errors. Decision matches were 2/20 (10%) in this run; payable amounts were available for 11/20, with 7/11 within 2% (median percentage error 0.04%). Missing or mismatched product/member context still limits golden accuracy; these measurements are not a production accuracy claim. Reports are in `eval/reports/report-verify2-20261224.json` and `eval/reports/report-m7isolated-20261226.json`; M7 case details are in `eval/reports/m7-cases.json`.
 
 The evaluation-only converter `eval.gold_pack.load_root_gold_pack()` reads the actual root `gold_set_20.json` (a top-level list) and `claims_index.json` (a top-level list of claim records). It joins by `claim_id`, resolves files under `claims/<claim_id>/`, preserves every provided payable as `Decimal` including numeric payables on query claims CLM008 and CLM016, and does not invent gold fraud flags (the source gold file has no `fraud_flags` field). Application runtime under `copilot/` never imports or reads this evaluation data.
 
@@ -124,7 +142,7 @@ Sessions expire after 30 minutes idle or 8 hours absolute; a new login invalidat
 - `POST /workbench/claims/{id}/actions` with `approve`, `reject`, `query`, `override`, `request_resubmission`, `accept_field`, or `correct_field`.
 - `GET /workbench/claims/{id}/reconciliation`
 
-The HTML queue/detail pages are a local shell over these authenticated APIs. Do not expose it on a network or use real claims until encrypted data stores, retention, authorization review, and audit administration are reviewed. Local `SOAP_MODE=mock` is clearly simulated; setting a different mode currently fails closed because a real SOAP adapter/WSDL mapping has not been supplied.
+The HTML queue/detail pages are a local shell over these authenticated APIs. Do not expose it on a network or use real claims until encrypted data stores, retention, authorization review, and audit administration are reviewed. `SOAP_MODE=mock` uses the local simulated source; `SOAP_MODE=http` uses the configured SOAP sandbox and session-based SOAP client.
 
 ## Data, privacy, and known limitations
 

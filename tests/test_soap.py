@@ -1,8 +1,41 @@
 from __future__ import annotations
 
 import pytest
+import httpx
 
 from copilot import database, soap
+
+
+def test_core_client_uses_sandbox_operation_contract():
+    requests = []
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        action = request.headers.get("SOAPAction", "").strip('"')
+        if action.endswith("/Login"):
+            body = "<LoginResponse><SessionToken>safe-test-token</SessionToken></LoginResponse>"
+        elif action.endswith("/GetPolicy"):
+            body = ("<GetPolicyResponse><PolicyNumber>P1</PolicyNumber><Plan>Starr Smart Health</Plan>"
+                    "<MemberName>Test Member</MemberName><Age>66</Age><Gender>F</Gender>"
+                    "<DateOfBirth>1960-01-02</DateOfBirth><SumInsured>500000</SumInsured>"
+                    "<FirstPolicyStartDate>2020-01-01</FirstPolicyStartDate></GetPolicyResponse>")
+        else:
+            body = "<Response><ReferenceNumber>R1</ReferenceNumber><Status>RECEIVED</Status></Response>"
+        return httpx.Response(200, text=f'<Envelope xmlns="http://schemas.xmlsoap.org/soap/envelope/">{body}</Envelope>')
+
+    http = httpx.Client(transport=httpx.MockTransport(respond))
+    client = soap.CoreClient(endpoint="https://sandbox.example/core", username="sandbox", password="test", http_client=http)
+    policy = client.get_policy("P1")
+    assert policy["plan_name"] == "Starr Smart Health"
+    assert policy["member_age"] == "66"
+    assert policy["start_date"] == "2020-01-01"
+    assert len(requests) == 2
+    request_body = requests[-1].content.decode()
+    assert "http://starrhealth.example/core/v1" in request_body
+    assert "<core:SessionToken>safe-test-token</core:SessionToken>" in request_body
+    assert "<soapenv:Header>" not in request_body
+    assert requests[-1].url.path == "/core"
+    assert requests[-1].headers["SOAPAction"].strip('"').endswith("/GetPolicy")
+    http.close()
 
 
 @pytest.fixture

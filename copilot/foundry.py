@@ -42,10 +42,17 @@ class AzureOpenAIClient:
 
     @classmethod
     def from_environment(cls) -> AzureOpenAIClient | None:
+        project_root = Path(__file__).resolve().parent.parent
         load_dotenv(
-            dotenv_path=Path(__file__).resolve().parent.parent / "secrets.env",
+            dotenv_path=project_root / ".env",
             override=False,
         )
+        load_dotenv(
+            dotenv_path=project_root / "secrets.env",
+            override=False,
+        )
+        if os.getenv("LLM_MODE", "auto").strip().casefold() in {"disabled", "off", "mock"}:
+            return None
         endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
         api_key = os.getenv("AZURE_OPENAI_API_KEY", "").strip()
         if bool(endpoint) != bool(api_key):

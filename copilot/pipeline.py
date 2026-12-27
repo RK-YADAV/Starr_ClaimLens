@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import difflib
 import re
 from decimal import Decimal, InvalidOperation
@@ -37,18 +38,27 @@ def extract_document_with_ocr(path: Path) -> tuple[OcrDocumentResult, str]:
     return result, category
 
 
+def ocr_storage_json(ocr_doc: OcrDocumentResult) -> str:
+    return json.dumps({"engine": ocr_doc.engine, "pages": [
+        {"page": p.page, "text": p.text, "method": p.method, "confidence": p.confidence,
+         "quality_score": p.quality_score, "quality_band": p.quality_band, "dpi": p.dpi,
+         "line_provenance": p.line_provenance} for p in ocr_doc.pages]}, ensure_ascii=False)
+
+
+def extraction_document(row: dict, pages: list[dict], classification: str) -> dict:
+    return {"file_id": row["file_id"], "filename": row["filename"], "sha256": row["sha256"],
+            "classification": classification,
+            "pages": [(p["page"], p["text"]) for p in pages],
+            "page_provenance": [p.get("line_provenance", []) for p in pages],
+            "page_quality": [{"page": p["page"], "score": p.get("quality_score"),
+                              "band": p.get("quality_band", "unscored"), "method": p.get("method")}
+                             for p in pages],
+            "page_count": max(1, len(pages)), "object_path": row.get("object_path")}
+
+
 def classify(text: str, filename: str) -> str:
-    content = f"{filename} {text}".casefold()
-    patterns = {
-        "bill": r"\b(invoice|bill|hospital charges|receipt|grand total|total amount)\b",
-        "discharge": r"\b(discharge summary|discharged|admission|diagnosis)\b",
-        "prescription": r"\b(prescription|tablet|dosage|medicine)\b",
-        "id": r"\b(member id|identity|date of birth|aadhaar|patient id)\b",
-    }
-    for label, pattern in patterns.items():
-        if re.search(pattern, content):
-            return label
-    return "other" if text.strip() else "unknown"
+    from copilot.structured import classify_page
+    return classify_page(f"{filename}\n{text}") if text.strip() else "unknown"
 
 
 def _first_match(text: str, patterns: list[str]) -> tuple[str | None, str | None]:

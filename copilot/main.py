@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from copilot import database, soap
+from copilot.evaluate import evaluate_claim
 from copilot import auth
 from copilot.agents.chatbot import ClaimChatbotAgent
 from copilot.agents.context import build_claim_context
@@ -27,9 +28,7 @@ from copilot.agents.sources import narrative_view
 from copilot.llm_handoff import hand_over_to_llm, payload_from_claim
 from copilot.ingestion import IntakeError, validate_file_url
 from copilot.models import FIELD_NAMES
-from copilot.pipeline import extract_document_with_ocr, extract_facts
-from copilot.policy import policy_for_number
-from copilot.rules import adjudicate
+from copilot.pipeline import extract_document_with_ocr, ocr_storage_json, extraction_document
 from copilot import narrative, soap
 from copilot.worker import start_worker, stop_worker
 
@@ -59,7 +58,7 @@ class EvalClaimRequest(BaseModel):
     claim_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
     policy_number: str = Field(min_length=1, max_length=80)
     files: list[str] = Field(min_length=1)
-    network: Literal[True]
+    network: bool
 
     @field_validator("files")
     @classmethod
@@ -72,6 +71,13 @@ class EvalClaimRequest(BaseModel):
             except IntakeError as exc:
                 raise ValueError(str(exc)) from exc
         return urls
+
+
+class NetworkStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    network: bool
+    reason: str = Field(min_length=1, max_length=1000)
 
 
 class OfficerAction(BaseModel):
@@ -113,6 +119,8 @@ def _eval_enabled() -> bool:
 
 
 def _llm_status() -> str:
+    if os.getenv("LLM_MODE", "auto").strip().casefold() in {"disabled", "off", "mock"}:
+        return "disabled"
     configured = (
         os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
         and os.getenv("AZURE_OPENAI_API_KEY", "").strip()
@@ -139,6 +147,22 @@ def _result_from_row(row: dict[str, Any]) -> dict[str, Any] | None:
     fields = result.get("fields", {})
     if fields.get("total_billed") is not None:
         fields["total_billed"] = Decimal(str(fields["total_billed"]))
+    if result.get("claim_type") not in {"inpatient", "daycare"}:
+        stored_type = None
+        if row.get("details_json"):
+            try:
+                context = (json.loads(row["details_json"]).get("policy_context") or {})
+                stored_type = context.get("claim_type")
+            except (ValueError, TypeError, AttributeError):
+                stored_type = None
+        if stored_type in {"inpatient", "daycare"}:
+            result["claim_type"] = stored_type
+        else:
+            admission = fields.get("admission_date")
+            discharge = fields.get("discharge_date")
+            result["claim_type"] = (
+                "daycare" if admission and discharge and admission == discharge else "inpatient"
+            )
     return result
 
 
@@ -263,12 +287,14 @@ def submit_eval_claim(request: EvalClaimRequest) -> JSONResponse:
     try:
         db.execute(
             """INSERT INTO claims(
-                claim_id, policy_number, file_urls, status, created_at, updated_at
-            ) VALUES (?, ?, ?, 'queued', ?, ?)""",
+                claim_id, policy_number, file_urls, status, network_status,
+                network_status_source, created_at, updated_at
+            ) VALUES (?, ?, ?, 'queued', ?, 'test_hook', ?, ?)""",
             (
                 request.claim_id,
                 request.policy_number,
                 json.dumps(request.files),
+                int(request.network),
                 now,
                 now,
             ),
@@ -309,12 +335,14 @@ def eval_claim_status(claim_id: str) -> JSONResponse:
         status = "queued" if row["status"] in {"queued", "awaiting_resubmission"} else "processing"
         return JSONResponse({"status": status})
     result = _result_from_row(row)
-    if not result or set(result) != {"decision", "payable_amount", "fields", "fraud_flags"}:
+    if not result or set(result) != {"decision", "payable_amount", "fields", "fraud_flags", "claim_type"}:
         raise HTTPException(500, "incomplete_recommendation")
     if set(result["fields"]) != set(FIELD_NAMES):
         raise HTTPException(500, "incomplete_field_set")
     if result["decision"] not in {"approve", "partial", "reject", "query"}:
         raise HTTPException(500, "invalid_decision_value")
+    if result["claim_type"] not in {"inpatient", "daycare"}:
+        raise HTTPException(500, "invalid_claim_type")
     if not set(result["fraud_flags"]).issubset(
         {"duplicate_bill", "impossible_dates", "total_mismatch", "name_age_mismatch"}
     ):
@@ -364,33 +392,9 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
             continue
         ocr_doc, classification = extract_document_with_ocr(path)
         hashes.append(row["sha256"])
-        documents.append(
-            {
-                "file_id": row["file_id"],
-                "filename": row["filename"],
-                "sha256": row["sha256"],
-                "classification": classification,
-                "pages": ocr_doc.page_tuples,
-                "page_count": max(1, len(ocr_doc.pages)),
-                "object_path": row["object_path"],
-                "avg_confidence": ocr_doc.avg_confidence,
-            }
-        )
-        stored_ocr_json = json.dumps(
-            {
-                "pages": [
-                    {
-                        "page": p.page,
-                        "text": p.text,
-                        "method": p.method,
-                        "confidence": p.confidence,
-                        "line_provenance": p.line_provenance,
-                    }
-                    for p in ocr_doc.pages
-                ]
-            },
-            ensure_ascii=False,
-        )
+        stored_pages = [p.as_dict() for p in ocr_doc.pages]
+        documents.append(extraction_document(row, stored_pages, classification))
+        stored_ocr_json = ocr_storage_json(ocr_doc)
         db = database.connect()
         try:
             db.execute(
@@ -401,8 +405,7 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
         finally:
             db.close()
 
-    facts, details, _reasons = extract_facts(documents, hashes)
-    details["files"] = [
+    files_meta = [
         {
             "file_id": d["file_id"],
             "filename": d["filename"],
@@ -413,32 +416,16 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
         }
         for d in documents
     ]
-    details["flags"] = []
-    policy = policy_for_number(claim["policy_number"])
-    decision = adjudicate(facts, policy)
-    details["policy"] = {
-        "policy_number": policy.policy_number,
-        "version": decision.policy_version,
-        "sha256": decision.policy_hash,
-        "unresolved_rules": list(policy.unresolved_rules),
-    }
-    details["reason_codes"] = decision.reason_codes
-    details["calculation_steps"] = [
-        {
-            "rule_id": step.rule_id,
-            "line_description": step.line_description,
-            "inputs": {key: str(val) for key, val in step.inputs.items()},
-            "output": str(step.output),
-            "clause_ref": step.clause_ref,
-        }
-        for step in decision.calculation_steps
-    ]
-    result = {
-        "decision": decision.decision,
-        "payable_amount": decision.payable_amount,
-        "fields": {k: details["fields"].get(k, {}).get("value") for k in FIELD_NAMES},
-        "fraud_flags": [],
-    }
+    result, details, decision = evaluate_claim(
+        claim_id,
+        str(claim["policy_number"]),
+        documents,
+        hashes,
+        files=files_meta,
+        network_status=(bool(claim["network_status"]) if claim.get("network_status") is not None else None),
+        network_status_source=claim.get("network_status_source"),
+    )
+    facts_line_count = len(details.get("lines") or [])
     now = database.utcnow()
     db = database.connect()
     try:
@@ -461,13 +448,13 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
         claim_id,
         actor,
         "reevaluated",
-        {"file_count": len(documents), "line_count": len(facts.lines), "decision": decision.decision},
+        {"file_count": len(documents), "line_count": facts_line_count, "decision": decision.decision},
     )
     return {
         "claim_id": claim_id,
         "status": "ready",
         "decision": decision.decision,
-        "line_count": len(facts.lines),
+        "line_count": facts_line_count,
     }
 
 
@@ -556,6 +543,7 @@ def workbench_generate_claim_summary(
         "claim_id": claim_id,
         "status": llm_result.get("status"),
         "error": llm_result.get("error"),
+        "diagnostic": llm_result.get("diagnostic"),
         "model": llm_result.get("model"),
         "response": response,
     }
@@ -569,6 +557,53 @@ def workbench_reevaluate_claim(
     user: dict[str, str] = Depends(auth.require_roles("officer", "senior_officer", "admin")),
 ) -> dict[str, Any]:
     auth.require_csrf(request, user, x_csrf_token)
+    return _reevaluate_stored_claim(claim_id, user["username"])
+
+
+@app.post("/workbench/claims/{claim_id}/network-status")
+def workbench_set_network_status(
+    request: Request,
+    claim_id: str,
+    body: NetworkStatusUpdate,
+    x_csrf_token: str | None = Header(default=None),
+    user: dict[str, str] = Depends(auth.require_roles("officer", "senior_officer", "admin")),
+) -> dict[str, Any]:
+    auth.require_csrf(request, user, x_csrf_token)
+    claim = database.claim_record(claim_id)
+    if not claim:
+        raise HTTPException(404, "claim_not_found")
+    if claim.get("status") not in {"ready", "awaiting_resubmission"}:
+        raise HTTPException(409, "network_status_requires_reviewable_claim")
+    prior_status = claim.get("network_status")
+    db = database.connect()
+    try:
+        details = json.loads(claim["details_json"]) if claim.get("details_json") else {}
+        policy_context = details.setdefault("policy_context", {})
+        policy_context["network_status"] = body.network
+        policy_context["network_status_source"] = "officer"
+        policy_context.setdefault("sources", {})["network_status"] = "officer"
+        db.execute(
+            "UPDATE claims SET network_status = ?, network_status_source = ? WHERE claim_id = ?",
+            (int(body.network), "officer", claim_id),
+        )
+        db.execute(
+            "UPDATE claims SET details_json = ? WHERE claim_id = ?",
+            (json.dumps(details, ensure_ascii=False, default=str), claim_id),
+        )
+        db.commit()
+    finally:
+        db.close()
+    database.append_audit(
+        claim_id,
+        user["username"],
+        "network_status_updated",
+        {
+            "prior": bool(prior_status) if prior_status is not None else None,
+            "network": body.network,
+            "hospital": (details.get("policy_context") or {}).get("hospital"),
+            "reason": body.reason.strip(),
+        },
+    )
     return _reevaluate_stored_claim(claim_id, user["username"])
 
 
@@ -772,23 +807,14 @@ async def workbench_upload_claim(
                     file_hash,
                     media_type,
                     classification,
-                    ocr_doc.full_text,
+                    ocr_storage_json(ocr_doc),
                     max(1, len(ocr_doc.pages)),
                     now,
                 ),
             )
-            documents.append(
-                {
-                    "file_id": file_id,
-                    "filename": safe_name,
-                    "sha256": file_hash,
-                    "classification": classification,
-                    "pages": ocr_doc.page_tuples,
-                    "page_count": max(1, len(ocr_doc.pages)),
-                    "object_path": str(final_path),
-                    "avg_confidence": ocr_doc.avg_confidence,
-                }
-            )
+            documents.append(extraction_document(
+                {"file_id": file_id, "filename": safe_name, "sha256": file_hash, "object_path": str(final_path)},
+                [p.as_dict() for p in ocr_doc.pages], classification))
         db.commit()
     except sqlite3.IntegrityError as exc:
         db.rollback()
@@ -799,8 +825,7 @@ async def workbench_upload_claim(
     finally:
         db.close()
 
-    facts, details, _reasons = extract_facts(documents, hashes)
-    details["files"] = [
+    files_meta = [
         {
             "file_id": d["file_id"],
             "filename": d["filename"],
@@ -811,35 +836,7 @@ async def workbench_upload_claim(
         }
         for d in documents
     ]
-    details["flags"] = []
-    policy = policy_for_number(clean_policy)
-    decision = adjudicate(facts, policy)
-    details["policy"] = {
-        "policy_number": policy.policy_number,
-        "version": decision.policy_version,
-        "sha256": decision.policy_hash,
-        "unresolved_rules": list(policy.unresolved_rules),
-    }
-    details["reason_codes"] = decision.reason_codes
-    details["calculation_steps"] = [
-        {
-            "rule_id": step.rule_id,
-            "line_description": step.line_description,
-            "inputs": {key: str(val) for key, val in step.inputs.items()},
-            "output": str(step.output),
-            "clause_ref": step.clause_ref,
-        }
-        for step in decision.calculation_steps
-    ]
-    result = {
-        "decision": decision.decision,
-        "payable_amount": decision.payable_amount,
-        "fields": {
-            k: details["fields"].get(k, {}).get("value")
-            for k in FIELD_NAMES
-        },
-        "fraud_flags": [],
-    }
+    result, details, decision = evaluate_claim(clean_id, clean_policy, documents, hashes, files=files_meta)
     db = database.connect()
     try:
         db.execute(
@@ -2155,7 +2152,7 @@ body {{
 </style>
 </head>
 <body>
-  <aside class="app-sidebar" aria-label="Primary navigation">
+  <aside class="app-sidebar hidden" id="app-sidebar" aria-label="Primary navigation">
     <div>
       <div class="sb-brand">
         <span class="sb-mark" aria-hidden="true">✦</span>
@@ -2434,6 +2431,7 @@ body {{
   <script>
   const csrfKey = 'starr_csrf';
   const loginPanel = document.getElementById('login-panel');
+  const appSidebar = document.getElementById('app-sidebar');
   const queuePanel = document.getElementById('workbench-split');
   const queueOverview = document.getElementById('queue-overview');
   const detailPlaceholder = document.getElementById('detail-placeholder');
@@ -2681,6 +2679,7 @@ body {{
   }}
 
   function showLogin(message) {{
+    appSidebar.classList.add('hidden');
     loginPanel.classList.remove('hidden');
     queuePanel.classList.add('hidden');
     queueOverview.classList.add('hidden');
@@ -2702,6 +2701,7 @@ body {{
       return;
     }}
     const data = await response.json();
+    appSidebar.classList.remove('hidden');
     loginPanel.classList.add('hidden');
     queuePanel.classList.remove('hidden');
     queueOverview.classList.remove('hidden');
@@ -3399,6 +3399,8 @@ def workbench_claim_page(
     total_claimed_val = (fields.get("total_billed") or {}).get("value") or (result.get("fields") or {}).get("total_billed")
     total_claimed_display = _format_money(total_claimed_val) if total_claimed_val is not None else "Not extracted"
     primary_hold = reason_codes[0] if reason_codes else ("TOTAL_MISMATCH" if any(f.get("check_id") == "total_mismatch" for f in flags) else "OFFICER_REVIEW")
+    if any(str(code).startswith("POLICY_CONTEXT_UNAVAILABLE:waiting_period") for code in reason_codes):
+        primary_hold = "Waiting period can't be checked: policy start date not available from the core system"
     if payable_raw is not None:
         payable_main = _format_money(payable_raw)
         payable_sub = "Calculated from extracted charges and applicable policy rules"
@@ -3693,6 +3695,46 @@ def workbench_claim_page(
         )
 
     unresolved_rules = policy_info.get("unresolved_rules") or []
+    policy_context = details.get("policy_context") or {}
+    policy_sources = policy_context.get("sources") or {}
+    claim_type = str(result.get("claim_type") or policy_context.get("claim_type") or "inpatient")
+    claim_type_label = "Day-care" if claim_type == "daycare" else "Inpatient"
+    network_value = policy_context.get("network_status")
+    if network_value is None and row.get("network_status") is not None:
+        network_value = bool(row["network_status"])
+    network_source = str(policy_context.get("network_status_source") or row.get("network_status_source") or "unknown")
+    hospital_name = html.escape(str(policy_context.get("hospital") or "Hospital not identified"))
+    if network_value is None:
+        network_panel_html = (
+            '<section class="fv-tab-summary" style="margin:.75rem 0">'
+            f'<strong>Claim type:</strong> {html.escape(claim_type_label)} &nbsp; '
+            f'<strong>Hospital:</strong> {hospital_name} &nbsp; '
+            '<strong>Network status:</strong> Unknown'
+            '<div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin-top:.5rem">'
+            '<label>Set network status <select id="network-status-select">'
+            '<option value="true">Network hospital</option>'
+            '<option value="false">Non-network hospital</option>'
+            '</select></label>'
+            '<input id="network-status-reason" maxlength="1000" placeholder="Reason for confirmation" aria-label="Reason for network status">'
+            '<button type="button" class="btn secondary" id="network-status-save">Save and reevaluate</button>'
+            '<span class="muted" id="network-status-message" role="status"></span>'
+            '</div></section>'
+        )
+    else:
+        network_panel_html = (
+            '<section class="fv-tab-summary" style="margin:.75rem 0">'
+            f'<strong>Claim type:</strong> {html.escape(claim_type_label)} &nbsp; '
+            f'<strong>Hospital:</strong> {hospital_name} &nbsp; '
+            f'<strong>Network status:</strong> {"Network" if network_value else "Non-network"} '
+            f'<span class="muted">(source: {html.escape(network_source.replace("_", " "))})</span>'
+            '</section>'
+        )
+    source_names = {"core": "core", "card": "card", "simulated core": "simulated core"}
+    source_html = "".join(
+        f"<li>{html.escape(name.replace('_', ' ').title())}: {html.escape(str(source_names.get(src, src)).title())}</li>"
+        for name, src in policy_sources.items()
+    )
+    simulated_core_note = "<p><strong>Simulated core data</strong> is being used for policy context.</p>" if policy_context.get("simulated_core") else ""
     policy_rows = narrative_view(
         claim_id,
         str(row.get("policy_number") or ""),
@@ -3721,6 +3763,8 @@ def workbench_claim_page(
         )
     policy_backing_html = (
         f"<p><strong>Policy:</strong> {policy} &nbsp;·&nbsp; <strong>Version:</strong> {html.escape(str(policy_info.get('version') or 'unmapped'))}</p>"
+        + simulated_core_note
+        + ("<ul style='margin:.4rem 0 0;padding-left:1.25rem'>" + source_html + "</ul>" if source_html else "")
         + (
             "<ul style='margin:.4rem 0 0;padding-left:1.25rem'>"
             + "".join(f"<li>{html.escape(str(u).replace('_', ' '))}</li>" for u in unresolved_rules)
@@ -3737,6 +3781,9 @@ def workbench_claim_page(
         f"Payable: {payable_main}",
         f"Active Flags: {', '.join(active_codes_list) if active_codes_list else 'None'}",
     ]
+    missing_docs = details.get("missing_documents") or []
+    if missing_docs:
+        notice_en.append("Missing documents: " + ", ".join(str(item).replace("_", " ") for item in missing_docs))
     notice_hi = [
         f"दावा: {claim_id} (पॉलिसी: {row.get('policy_number') or '—'})",
         f"निर्णय: {decision_display}",
@@ -3880,6 +3927,7 @@ def workbench_claim_page(
         <div class="fv-kpi-sub">{html.escape(eval_flag_sub)}</div>
       </article>
     </section>
+    {network_panel_html}
 
     <div class="fv-tabs" role="tablist">
       <button type="button" class="fv-tab active" data-fv-tab="overview">Overview &amp; Audit</button>
@@ -4023,6 +4071,34 @@ def workbench_claim_page(
   const actionOk = document.getElementById('action-ok');
   const summaryButton = document.getElementById('fv-generate-summary');
   const summaryStatus = document.getElementById('fv-summary-status');
+  const networkSaveButton = document.getElementById('network-status-save');
+  if (networkSaveButton) {{
+    networkSaveButton.addEventListener('click', async () => {{
+      const networkStatus = document.getElementById('network-status-select').value;
+      const reasonInput = document.getElementById('network-status-reason');
+      const message = document.getElementById('network-status-message');
+      const reason = reasonInput.value.trim();
+      if (!reason) {{ message.textContent = 'Add a reason before saving.'; return; }}
+      networkSaveButton.disabled = true;
+      message.textContent = 'Saving and reevaluating…';
+      try {{
+        const response = await fetch('/workbench/claims/' + encodeURIComponent(claimId) + '/network-status', {{
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {{ 'Content-Type': 'application/json', 'X-CSRF-Token': sessionStorage.getItem(csrfKey) || '' }},
+          body: JSON.stringify({{ network: networkStatus === 'true', reason }}),
+        }});
+        const data = await response.json().catch(() => ({{}}));
+        if (!response.ok) {{ message.textContent = data.detail || 'Could not save network status.'; return; }}
+        message.textContent = 'Saved. Reloading…';
+        window.location.reload();
+      }} catch (_error) {{
+        message.textContent = 'Request failed. Try again.';
+      }} finally {{
+        networkSaveButton.disabled = false;
+      }}
+    }});
+  }}
 
   summaryButton.addEventListener('click', async () => {{
     summaryButton.disabled = true;
@@ -4035,7 +4111,8 @@ def workbench_claim_page(
       }});
       const data = await response.json().catch(() => ({{}}));
       if (!response.ok || data.status !== 'ok') {{
-        summaryStatus.textContent = 'LLM draft unavailable: ' + (data.error || data.status || response.status);
+        const detail = data.diagnostic ? ' (' + data.diagnostic + ')' : '';
+        summaryStatus.textContent = 'LLM draft unavailable: ' + (data.error || data.status || response.status) + detail;
         return;
       }}
       summaryStatus.textContent = 'Validated. Reloading…';

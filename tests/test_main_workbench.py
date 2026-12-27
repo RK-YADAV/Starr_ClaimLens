@@ -32,6 +32,7 @@ def _seed_ready_claim(claim_id: str = "WB-1", *, with_file: bool = False, data_d
             "total_billed": "100.00",
         },
         "fraud_flags": [],
+        "claim_type": "inpatient",
     }
     details = {
         "fields": {
@@ -260,6 +261,53 @@ def test_workbench_actions_field_correction_and_resubmission(tmp_path, monkeypat
         assert client.get("/workbench/claims/WB-1").json()["status"] == (
             "awaiting_resubmission"
         )
+
+
+def test_workbench_can_set_unknown_network_status_and_reevaluate(tmp_path, monkeypatch):
+    data_dir = tmp_path / "wb-network"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_BOOTSTRAP_PASSWORD", BOOTSTRAP_PASSWORD)
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "true")
+    monkeypatch.setattr(main, "start_worker", lambda: None)
+    monkeypatch.setattr(main, "stop_worker", lambda: None)
+    monkeypatch.setattr(
+        main,
+        "_reevaluate_stored_claim",
+        lambda claim_id, actor: {"claim_id": claim_id, "status": "ready", "actor": actor},
+    )
+
+    with TestClient(main.app, base_url="https://testserver") as client:
+        admin = _login(client, "admin", BOOTSTRAP_PASSWORD)
+        _seed_ready_claim("WB-NETWORK")
+        db = database.connect()
+        try:
+            details = {"policy_context": {"hospital": "Starr City Hospital"}}
+            db.execute(
+                "UPDATE claims SET details_json = ? WHERE claim_id = ?",
+                (json.dumps(details), "WB-NETWORK"),
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        page = client.get("/workbench/claims/WB-NETWORK/view")
+        assert "Claim type:</strong> Inpatient" in page.text
+        assert "Network status:</strong> Unknown" in page.text
+        assert "Starr City Hospital" in page.text
+
+        updated = client.post(
+            "/workbench/claims/WB-NETWORK/network-status",
+            headers={"X-CSRF-Token": admin["csrf_token"]},
+            json={"network": False, "reason": "Hospital is not in the network directory"},
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["status"] == "ready"
+        saved = database.claim_record("WB-NETWORK")
+        assert saved["network_status"] == 0
+        assert saved["network_status_source"] == "officer"
+        audit = database.audit_for("WB-NETWORK")
+        assert any(event["action"] == "network_status_updated" for event in audit)
 
 
 def test_workbench_file_path_traversal_blocked(tmp_path, monkeypatch):

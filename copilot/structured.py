@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -44,10 +45,16 @@ _KNOWN_LABELS = (
     "Room Type",
     "Room",
     "GSTIN",
+    "Admitted", "Discharged", "Age / Sex", "Name", "IP No", "Treating doctor",
 )
 
+def _label_pattern(label: str) -> str:
+    return r"\s*".join(re.escape(word) for word in label.split())
+
+_LABEL_ALT = "|".join(_label_pattern(label) for label in sorted(_KNOWN_LABELS, key=len, reverse=True))
+
 _GLUED_LABEL_RE = re.compile(
-    r"(?<!^)(?<!\s)(" + "|".join(re.escape(l) for l in _KNOWN_LABELS) + r")\s*[:;]",
+    r"(?<!^)(?<!\s)(" + _LABEL_ALT + r")\s*[:;]",
     re.IGNORECASE,
 )
 
@@ -132,23 +139,23 @@ def pages_from_documents(documents: list[dict[str, Any]]) -> list[PageData]:
 
 def classify_page(text: str) -> str:
     low = (text or "").casefold()
-    if any(k in low for k in ("policy card", "sum insured", "member:", "dob:", "policy no")):
-        if "particulars" not in low and "discharge summary" not in low:
-            return "policy_card"
-    if any(k in low for k in ("discharge summary", "date of admission", "date of discharge", "final diagnosis")):
+    if re.search(r"policy\s*no.*sum\s*insured|policy\s*card|member\s*:.*dob\s*:", low):
+        return "policy_card"
+    if re.search(r"discharge\s*summary|date\s*of\s*admission|date\s*of\s*discharge|final\s*diagnosis", low):
         return "discharge"
-    if any(k in low for k in ("prescription", "rx", "tablet", "capsule", "mg ", "tds", "bd")):
-        if "particulars" not in low and "grand total" not in low:
-            return "prescription"
-    if any(k in low for k in ("lab report", "laboratory", "collected:", "reference range", "hemoglobin", "platelet")):
+    if re.search(r"lab\s*report|laboratory|collected\s*:|reference\s*range|hemoglobin|platelet", low):
         return "lab_report"
-    if any(k in low for k in ("bill no", "invoice", "particulars", "grand total", "total billed", "amount")):
+    if re.search(r"\b(?:prescription|rx|tablet|capsule|mg|tds|bd|od)\b", low):
+        if not re.search(r"particulars|grand\s*total", low): return "prescription"
+    if re.search(r"bill\s*no|invoice|particulars|grand\s*total|total\s*billed|amount", low):
         return "bill"
-    return "bill"
+    if re.search(r"member\s*id|identity|date\s*of\s*birth|aadhaar|patient\s*id", low):
+        return "id"
+    return "other"
 
 
 def _normalise_line(line: str) -> str:
-    s = line.replace(";", ":")
+    s = "".join(c for c in unicodedata.normalize("NFKD", line) if not unicodedata.combining(c)).replace(";", ":")
     s = _GLUED_LABEL_RE.sub(r" \1:", s)
     return re.sub(r"\s+", " ", s).strip()
 
@@ -273,14 +280,28 @@ def categorise(description: str) -> str:
     return "other"
 
 
-def parse_room(lines: list[BillLine]) -> tuple[str | None, Decimal | None, int | None]:
-    for ln in lines:
+def parse_room(lines: list[BillLine], admission_date: str | None = None, discharge_date: str | None = None) -> tuple[str | None, Decimal | None, int | None]:
+    room_candidates = [ln for ln in lines if ln.category in {"room", "icu"}]
+    room_candidates.sort(key=lambda ln: ln.category == "icu")
+    for ln in room_candidates:
         if ln.category in {"room", "icu"}:
             m = re.search(r"(\d+)\s*(?:days?|nights?)", ln.description, re.IGNORECASE)
             if not m:
                 m = re.search(r"(?:x|×)\s*(\d+)\b", ln.description, re.IGNORECASE)
             days = int(m.group(1)) if m else None
-            rate = (ln.amount / Decimal(days)).quantize(CENT, rounding=ROUND_HALF_UP) if days and days > 0 else ln.amount
+            stated = re.search(r"(?:@|at)?\s*(?:Rs\.?|INR|â‚¹)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:/\s*day|per\s+day)", ln.description, re.I)
+            if stated:
+                rate = parse_money(stated.group(1))
+            elif days and days > 0 and ln.amount is not None:
+                rate = (ln.amount / Decimal(days)).quantize(CENT, rounding=ROUND_HALF_UP)
+            elif admission_date and discharge_date and ln.amount is not None:
+                try:
+                    days = max(1, (date.fromisoformat(discharge_date) - date.fromisoformat(admission_date)).days)
+                    rate = (ln.amount / Decimal(days)).quantize(CENT, rounding=ROUND_HALF_UP)
+                except ValueError:
+                    rate = None
+            else:
+                rate = None
             return ln.category, rate, days
     return None, None, None
 
@@ -302,20 +323,14 @@ def _extract_label_values(text: str) -> dict[str, str]:
     lines = [l for l in lines if l]
     for i, norm in enumerate(lines):
         norm_fixed = re.sub(r"\bsuminsured\b", "Sum Insured", norm, flags=re.IGNORECASE)
-        for label in _KNOWN_LABELS:
-            m = re.search(r"\b" + re.escape(label) + r"\s*:\s*([^|]+?)(?=\s+[A-Za-z ]{2,20}:|$)", norm_fixed, re.IGNORECASE)
+        for label in sorted(_KNOWN_LABELS, key=len, reverse=True):
+            m = re.search(r"\b" + _label_pattern(label) + r"\s*:\s*([^|]+?)(?=\s*\b(?:" + _LABEL_ALT + r")\s*:|$)", norm_fixed, re.IGNORECASE)
             if m:
                 key = label.casefold().replace(" ", "_")
                 val = m.group(1).strip()
                 if val and key not in out:
                     out[key] = val
                 continue
-            # OCR quirk: value sits on the line immediately above a bare label ("Starr Smart Health\nPlan:")
-            if re.fullmatch(re.escape(label) + r"\s*:", norm_fixed, re.IGNORECASE) and i > 0:
-                key = label.casefold().replace(" ", "_")
-                prev = lines[i - 1].strip()
-                if prev and not prev.endswith(":") and key not in out:
-                    out[key] = prev
     # Direct fallback for printed Starr plan names anywhere on the card
     if "plan" not in out and "plan_name" not in out:
         m_plan = re.search(r"\b(Starr\s+(?:Smart\s+Health|Family\s+Floater|Senior\s+Care))\b", text, re.IGNORECASE)
@@ -329,9 +344,18 @@ def _parse_geometric_bill_rows(
 ) -> tuple[list[BillLine], Decimal | None, list[str]]:
     amount_pattern = re.compile(r"^(?:₹|Rs\.?|INR)?\s*(\d[\d,]*(?:[.,]\d{2})?)$", re.IGNORECASE)
     amount_cells: list[tuple[Token, Decimal, list[float]]] = []
+    header_rows = {t.row for t in page.tokens if t.row and re.search(r"\b(particulars|description)\b", t.text, re.I)}
+    amount_header_rows = {t.row for t in page.tokens if t.row and re.search(r"\bamount\b", t.text, re.I)}
+    header_row = min((r for r in header_rows if any(abs(r-a) <= 1 for a in amount_header_rows)), default=None)
+    total_rows = [t.row for t in page.tokens if t.row and re.search(r"\btotal\b", t.text, re.I)]
+    first_total_row = min(total_rows, default=None)
     for token in page.tokens:
         bbox = token.bbox
         if not bbox or len(bbox) != 4 or bbox[0] < 0.55:
+            continue
+        if header_row is not None and token.row <= header_row:
+            continue
+        if first_total_row is not None and token.row > first_total_row:
             continue
         match = amount_pattern.fullmatch(token.text.strip())
         amount = parse_money(match.group(1)) if match else None
@@ -380,7 +404,8 @@ def _parse_geometric_bill_rows(
             for index, token, bbox in descriptions
             if index not in used_descriptions
             and bbox[2] <= amount_bbox[0] + 0.02
-            and abs(amount_y - (bbox[1] + bbox[3]) / 2) <= 0.015
+            and (token.row == amount_token.row if token.row and amount_token.row
+                 else abs(amount_y - (bbox[1] + bbox[3]) / 2) <= 0.015)
         ]
         if not matches:
             continue
@@ -510,7 +535,7 @@ def parse_bill(page: PageData) -> dict[str, Any]:
             stated_total = geometric_total
         quality_signals = geometric_quality
 
-    line_sum = sum((l.amount for l in lines), Decimal("0.00")).quantize(CENT, rounding=ROUND_HALF_UP)
+    line_sum = sum((l.amount for l in lines if l.amount is not None), Decimal("0.00")).quantize(CENT, rounding=ROUND_HALF_UP)
     if stated_total is not None and lines and abs(stated_total - line_sum) > Decimal("1.00"):
         flags.append("total_mismatch")
 
@@ -526,6 +551,7 @@ def parse_bill(page: PageData) -> dict[str, Any]:
         "line_sum": line_sum,
         "flags": flags,
         "quality_signals": quality_signals,
+        "unreadable_lines": [l.description for l in lines if l.amount is None],
     }
 
 
@@ -561,21 +587,21 @@ def extract_claim(
     for p in pages_sorted:
         kv = _extract_label_values(p.text)
         ev = Evidence(file_id=p.file_id, page=p.page, excerpt=None, bbox=None, line=None)
-        nm = clean_name(kv.get("patient_name") or kv.get("patient") or kv.get("member_name") or kv.get("member"))
+        nm = clean_name(kv.get("patient_name") or kv.get("patient") or kv.get("member_name") or kv.get("member") or kv.get("name"))
         if nm:
             seen_names.append((p.filename, nm))
             if patient_name is None:
                 patient_name, patient_src = nm, ev
-        if kv.get("age"):
-            m_age = re.search(r"(\d{1,3})", kv["age"])
+        if kv.get("age") or kv.get("age_/_sex"):
+            m_age = re.search(r"(\d{1,3})", kv.get("age") or kv.get("age_/_sex", ""))
             if m_age:
                 seen_ages.append((p.filename, int(m_age.group(1))))
         if admission_date is None:
-            ad = parse_date(kv.get("admission_date") or kv.get("date_of_admission") or kv.get("doa"))
+            ad = parse_date(kv.get("admission_date") or kv.get("date_of_admission") or kv.get("doa") or kv.get("admitted"))
             if ad:
                 admission_date, admission_src = ad, ev
         if discharge_date is None:
-            dd = parse_date(kv.get("discharge_date") or kv.get("date_of_discharge") or kv.get("dod"))
+            dd = parse_date(kv.get("discharge_date") or kv.get("date_of_discharge") or kv.get("dod") or kv.get("discharged"))
             if dd:
                 discharge_date, discharge_src = dd, ev
         if diagnosis is None and kv.get("diagnosis"):
@@ -633,7 +659,7 @@ def extract_claim(
                 }
             )
 
-    total_billed = sum((l.amount for l in all_lines), Decimal("0.00")).quantize(CENT, rounding=ROUND_HALF_UP) if all_lines else None
+    total_billed = sum((l.amount for l in all_lines if l.amount is not None), Decimal("0.00")).quantize(CENT, rounding=ROUND_HALF_UP) if any(l.amount is not None for l in all_lines) else None
     if total_billed is None and bills:
         stated = [b["stated_total"] for b in bills if b["stated_total"] is not None]
         if stated:
@@ -648,7 +674,35 @@ def extract_claim(
         cross_findings.append({"kind": "age", "compared_values": [str(a) for a in unique_ages]})
 
     accident = bool(history and re.search(r"road\s*traffic\s*accident|rta|accident|trauma|injury", history, re.IGNORECASE))
-    room_type, room_rate, room_days = parse_room(all_lines)
+    room_type, room_rate, room_days = parse_room(all_lines, admission_date, discharge_date)
+    room_rate_source = "stated" if room_rate is not None and any(re.search(r"(?:@|at)?\s*(?:Rs\.?|INR|â‚¹).*?(?:/\s*day|per\s+day)", l.description, re.I) for l in all_lines if l.category in {"room", "icu"}) else ("amount_over_days" if room_days else ("dates" if room_rate is not None else None))
+    room_rates_by_line: dict[str, str] = {}
+    room_rate_conflicts: list[str] = []
+    date_nights = None
+    if admission_date and discharge_date:
+        try: date_nights = max(1, (date.fromisoformat(discharge_date) - date.fromisoformat(admission_date)).days)
+        except ValueError: date_nights = None
+    for room_line in all_lines:
+        if room_line.category not in {"room", "icu"} or room_line.amount is None: continue
+        stated_match = re.search(r"(?:@|at)?\s*(?:Rs\.?|INR|â‚¹)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:/\s*day|per\s+day)", room_line.description, re.I)
+        days_match = re.search(r"(?:x|Ã—)\s*(\d+)\b|(\d+)\s*(?:days?|nights?)\b", room_line.description, re.I)
+        line_days = int(next(g for g in days_match.groups() if g)) if days_match else date_nights
+        derived = (room_line.amount / Decimal(line_days)).quantize(CENT, rounding=ROUND_HALF_UP) if line_days else None
+        stated_rate = parse_money(stated_match.group(1)) if stated_match else None
+        if stated_rate is not None and derived is not None and abs(stated_rate - derived) > Decimal("1.00"):
+            room_rate_conflicts.append(room_line.description)
+        rate_value = stated_rate or derived
+        if rate_value is not None: room_rates_by_line[room_line.description] = str(rate_value)
+    if room_rate_conflicts:
+        quality_signals.extend(f"room_rate_conflict:{desc}" for desc in room_rate_conflicts)
+    if room_rate is None:
+        for page in pages:
+            header_rate = re.search(r"\broom\s*:\s*(?:@\s*)?(?:Rs\.?|INR|â‚¹)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:/\s*day|per\s+day)", page.text, re.I)
+            if header_rate:
+                room_rate = parse_money(header_rate.group(1))
+                room_rate_source = "stated"
+                room_type = room_type or "room"
+                break
     member_age = age_on(member_dob, admission_date) or (seen_ages[0][1] if seen_ages else None)
 
     policy_context = {
@@ -661,12 +715,20 @@ def extract_claim(
         "room_type": room_type,
         "room_rate_per_day": str(room_rate) if room_rate is not None else None,
         "room_days": room_days,
+        "room_rate_source": room_rate_source,
+        "room_rates_by_line": room_rates_by_line,
+        "room_rate_conflicts": room_rate_conflicts,
         "history": history,
         "accident": accident,
         "procedure": procedure,
         "diagnosis_code": diagnosis_code,
         "hospital": hospital,
-        "policy_start_date": None,
+    }
+    policy_context["sources"] = {
+        key: "card" for key, value in {
+            "plan_name": plan_name, "member_name": member_name, "member_dob": member_dob,
+            "sum_insured": sum_insured, "policy_number": card_policy_number,
+        }.items() if value is not None
     }
 
     fields = {
@@ -705,7 +767,7 @@ def extract_claim(
         "lines": [
             {
                 "description": l.description,
-                "amount": str(l.amount),
+                "amount": str(l.amount) if l.amount is not None else None,
                 "category": l.category,
                 "confidence": l.confidence,
                 "evidence": {

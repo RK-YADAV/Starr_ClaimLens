@@ -1,11 +1,12 @@
-schema_version: 2
+﻿schema_version: 2
 plan: senior
 version: v1
 plan_names:
   - "Starr Senior Care"
   - "Senior Care"
   - "Senior"
-coverage_clause: "1.1"
+coverage_clause: "2.1"
+sum_insured_clause: "1.3"
 room_rent:
   normal_limit_per_day: "5000"
   icu_limit_per_day: "10000"
@@ -27,7 +28,7 @@ claim_sub_limits:
 copay:
   percent: "20"
   min_age: null
-  clause: "4.4"
+  clause: "6.1"
 waiting_periods:
   initial_30_days:
     days: 30
@@ -42,12 +43,24 @@ waiting_periods:
       - knee replacement
       - hysterectomy
       - kidney stone
+      - kidney stones
+      - renal calculus
       - renal calculi
+      - nephrolithiasis
+      - ureteric calculus
+      - total knee replacement
+      - tkr
     clause: "3.2"
 accident_keywords:
-  - "road traffic accident"
-  - "rta"
   - "accident"
+  - "accidental"
+  - "fracture"
+  - "road traffic"
+  - "rta"
+  - "injury"
+  - "trauma"
+  - "burn"
+  - "fall"
 non_payable_items:
   clause: "5.1"
   keywords:
@@ -59,3 +72,5 @@ non_payable_items:
     - "diet charges for attendant"
     - "telephone"
     - "cosmetic"
+
+day_care_procedures: []

@@ -253,7 +253,7 @@ async def soap_endpoint(request: Request) -> Response:
             f"<core:MemberDob>{xml_escape(str(info.get('MemberDob') or ''))}</core:MemberDob>"
             f"<core:SumInsured>{xml_escape(str(info.get('SumInsured') or ''))}</core:SumInsured>"
             f"<core:StartDate>{xml_escape(str(info.get('StartDate') or ''))}</core:StartDate>"
-            f"<core:Status>{xml_escape(str(info.get('Status') or 'ACTIVE'))}</core:Status>"
+            f"<core:Status>{xml_escape(str(info.get('Status') or ''))}</core:Status>"
             f"</core:GetPolicyResponse>"
         )
 

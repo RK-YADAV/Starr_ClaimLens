@@ -45,6 +45,8 @@ def init_db() -> None:
                     result_json TEXT,
                     details_json TEXT,
                     error_code TEXT,
+                    network_status INTEGER,
+                    network_status_source TEXT,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -161,6 +163,15 @@ def init_db() -> None:
                 row[1]
                 for row in db.execute("PRAGMA table_info(soap_submissions)").fetchall()
             }
+            claim_cols = {
+                row[1] for row in db.execute("PRAGMA table_info(claims)").fetchall()
+            }
+            for col_name, col_type in (
+                ("network_status", "INTEGER"),
+                ("network_status_source", "TEXT"),
+            ):
+                if col_name not in claim_cols:
+                    db.execute(f"ALTER TABLE claims ADD COLUMN {col_name} {col_type}")
             for col_name, col_type in (
                 ("attempts", "INTEGER NOT NULL DEFAULT 0"),
                 ("next_attempt_at", "TEXT"),
@@ -175,6 +186,10 @@ def init_db() -> None:
                     db.execute(
                         f"ALTER TABLE soap_submissions ADD COLUMN {col_name} {col_type}"
                     )
+            core_cols = {row[1] for row in db.execute("PRAGMA table_info(core_policies)").fetchall()}
+            for col_name, col_type in (("error_code", "TEXT"), ("attempts", "INTEGER NOT NULL DEFAULT 0"), ("next_attempt_at", "TEXT"), ("source_fingerprint", "TEXT"), ("member_age", "INTEGER"), ("member_gender", "TEXT")):
+                if col_name not in core_cols:
+                    db.execute(f"ALTER TABLE core_policies ADD COLUMN {col_name} {col_type}")
             # Resume interrupted work after a process restart.
             db.execute(
                 """UPDATE claims SET status = 'queued', updated_at = ?

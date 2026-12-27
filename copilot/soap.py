@@ -1,20 +1,32 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import random
 import threading
 import time
 import uuid
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 import httpx
+from dotenv import load_dotenv
 
 from copilot import database
+
+
+def _load_soap_settings() -> None:
+    disabled = os.getenv("PYTHON_DOTENV_DISABLED", "").strip().casefold()
+    if disabled in {"1", "true", "yes"}:
+        return
+    project_root = Path(__file__).resolve().parent.parent
+    load_dotenv(project_root / ".env", override=False)
+    load_dotenv(project_root / "secrets.env", override=False)
 
 try:
     from defusedxml import ElementTree as SafeET  # type: ignore[import-not-found]
@@ -23,13 +35,91 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-_NS = "urn:starr:core:v1"
+_NS = "http://starrhealth.example/core/v1"
 _SOAP_ENV = "http://schemas.xmlsoap.org/soap/envelope/"
 _integration_stop = threading.Event()
 _integration_thread: threading.Thread | None = None
 
 _TERMINAL_CORE_STATUSES = {"APPROVED", "REJECTED", "HELD", "PAID"}
-_NON_RETRYABLE_FAULTS = {"AUTH_FAILED", "VALIDATION_FAILED", "IDEMPOTENCY_CONFLICT", "POLICY_NOT_FOUND", "CLAIM_NOT_FOUND"}
+_NON_RETRYABLE_FAULTS = {"AUTH_FAILED", "VALIDATION_FAILED", "INVALID_REQUEST", "IDEMPOTENCY_CONFLICT", "POLICY_NOT_FOUND", "CLAIM_NOT_FOUND"}
+
+
+class PolicyNotFound(RuntimeError):
+    pass
+
+
+class LocalPolicySource:
+    def __init__(self, path: Path | None = None):
+        self.path = path or Path(os.getenv("MOCK_SOAP_POLICIES", "data/soap_mock_policies.json"))
+
+    def get_policy(self, policy_number: str, correlation_id: str | None = None) -> dict[str, Any]:
+        policies = json.loads(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+        if isinstance(policies, list):
+            policies = {str(item.get("PolicyNumber", "")).strip().upper(): item for item in policies}
+        normalized = str(policy_number).strip().upper()
+        record = next((value for key, value in policies.items() if str(key).strip().upper() == normalized or str(value.get("PolicyNumber", "")).strip().upper() == normalized), None)
+        if not record:
+            raise PolicyNotFound("POLICY_NOT_FOUND")
+        return {"policy_number": normalized, "plan_name": record.get("PlanName") or None,
+                "member_name": record.get("MemberName") or None, "member_dob": record.get("MemberDob") or None,
+                "member_age": record.get("Age") or None, "member_gender": record.get("Gender") or None,
+                "sum_insured": record.get("SumInsured") or None, "start_date": record.get("StartDate") or None,
+                "end_date": record.get("EndDate") or None, "policy_status": record.get("Status") or None}
+
+    def fingerprint(self) -> str:
+        return hashlib.sha256(self.path.read_bytes()).hexdigest() if self.path.is_file() else "missing"
+
+
+class HttpCorePolicySource:
+    def __init__(self, client: "CoreClient | None" = None): self.client = client or CoreClient(timeout_seconds=7, max_attempts=2)
+    def get_policy(self, policy_number: str, correlation_id: str | None = None) -> dict[str, Any]:
+        return self.client.get_policy(str(policy_number).strip().upper(), correlation_id)
+
+
+def policy_source() -> Any:
+    return LocalPolicySource() if _soap_mode() == "mock" else HttpCorePolicySource()
+
+
+def lookup_policy_cached(policy_number: str, max_age_hours: int = 24) -> dict[str, Any] | None:
+    normalized = str(policy_number).strip().upper()
+    db = database.connect()
+    try:
+        row = db.execute("SELECT * FROM core_policies WHERE upper(trim(policy_number))=?", (normalized,)).fetchone()
+    finally:
+        db.close()
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat()
+    source = policy_source()
+    source_fp = source.fingerprint() if hasattr(source, "fingerprint") else "http"
+    if row and row["fetched_at"] >= cutoff and row["lookup_status"] != "error" and row["source_fingerprint"] == source_fp:
+        return dict(row)
+    if row and row["lookup_status"] == "error" and row["next_attempt_at"] and row["next_attempt_at"] > database.utcnow() and row["source_fingerprint"] == source_fp:
+        return dict(row)
+    try:
+        data = source.get_policy(normalized, str(uuid.uuid4()))
+        record = {"policy_number": normalized, "lookup_status": "found", "plan_name": data.get("plan_name"),
+                  "member_name": data.get("member_name"), "member_dob": data.get("member_dob"), "sum_insured": data.get("sum_insured"),
+                  "member_age": data.get("member_age"), "member_gender": data.get("member_gender"),
+                  "start_date": data.get("start_date"), "end_date": data.get("end_date"), "policy_status": data.get("policy_status"),
+                  "simulated": int(_soap_mode() == "mock"), "correlation_id": str(uuid.uuid4()), "fetched_at": database.utcnow(),
+                  "error_code": None, "attempts": 0, "next_attempt_at": None, "source_fingerprint": source_fp}
+    except PolicyNotFound:
+        record = {"policy_number": normalized, "lookup_status": "not_found", "plan_name": None, "member_name": None, "member_dob": None,
+                  "member_age": None, "member_gender": None, "sum_insured": None, "start_date": None, "end_date": None, "policy_status": None, "simulated": int(_soap_mode() == "mock"),
+                  "correlation_id": str(uuid.uuid4()), "fetched_at": database.utcnow(), "error_code": "POLICY_NOT_FOUND", "attempts": 1, "next_attempt_at": None, "source_fingerprint": source_fp}
+    except Exception as exc:
+        attempt = (int(row["attempts"] or 0) if row else 0) + 1
+        record = {"policy_number": normalized, "lookup_status": "error", "plan_name": None, "member_name": None, "member_dob": None,
+                  "member_age": None, "member_gender": None, "sum_insured": None, "start_date": None, "end_date": None, "policy_status": None, "simulated": int(_soap_mode() == "mock"),
+                  "correlation_id": str(uuid.uuid4()), "fetched_at": database.utcnow(), "error_code": type(exc).__name__, "attempts": attempt,
+                  "next_attempt_at": (datetime.now(timezone.utc) + timedelta(seconds=min(3600, 2 ** min(attempt, 12)))).isoformat(), "source_fingerprint": source_fp}
+    db = database.connect()
+    try:
+        db.execute("""INSERT OR REPLACE INTO core_policies(policy_number,lookup_status,plan_name,member_name,member_dob,member_age,member_gender,sum_insured,start_date,end_date,policy_status,simulated,correlation_id,fetched_at,error_code,attempts,next_attempt_at,source_fingerprint)
+                      VALUES (:policy_number,:lookup_status,:plan_name,:member_name,:member_dob,:member_age,:member_gender,:sum_insured,:start_date,:end_date,:policy_status,:simulated,:correlation_id,:fetched_at,:error_code,:attempts,:next_attempt_at,:source_fingerprint)""", record)
+        db.commit()
+    finally:
+        db.close()
+    return record
 
 
 class SoapFaultError(RuntimeError):
@@ -40,14 +130,9 @@ class SoapFaultError(RuntimeError):
 
 
 def _envelope(body_xml: str, correlation_id: str, session_token: str | None = None) -> str:
-    tok_xml = f"<core:SessionToken>{xml_escape(session_token)}</core:SessionToken>" if session_token else ""
     return (
         f'<?xml version="1.0" encoding="utf-8"?>'
         f'<soapenv:Envelope xmlns:soapenv="{_SOAP_ENV}" xmlns:core="{_NS}">'
-        f"<soapenv:Header>"
-        f"<core:CorrelationId>{xml_escape(correlation_id)}</core:CorrelationId>"
-        f"{tok_xml}"
-        f"</soapenv:Header>"
         f"<soapenv:Body>{body_xml}</soapenv:Body>"
         f"</soapenv:Envelope>"
     )
@@ -71,7 +156,8 @@ class CoreClient:
         backoff_seconds: float | None = None,
         http_client: httpx.Client | None = None,
     ) -> None:
-        self.endpoint = endpoint or os.getenv("SOAP_ENDPOINT", "http://127.0.0.1:8081/soap")
+        _load_soap_settings()
+        self.endpoint = endpoint or os.getenv("SOAP_ENDPOINT", "https://d1zpa9eaxy19y4.cloudfront.net/core")
         self.username = username if username is not None else os.getenv("SOAP_USERNAME", "")
         self.password = password if password is not None else os.getenv("SOAP_PASSWORD", "")
         self.timeout_seconds = timeout_seconds if timeout_seconds is not None else float(os.getenv("SOAP_TIMEOUT_SECONDS", "15"))
@@ -80,11 +166,12 @@ class CoreClient:
         self._client = http_client
         self._token: str | None = None
         self._token_expires_at: float = 0.0
+        self._session_calls = 0
         self._lock = threading.Lock()
 
     def _post(self, operation: str, xml_body: str, correlation_id: str, session_token: str | None = None) -> Any:
         payload = _envelope(xml_body, correlation_id, session_token)
-        headers = {"Content-Type": "text/xml; charset=utf-8", "SOAPAction": f'"{_NS}#{operation}"'}
+        headers = {"Content-Type": "text/xml; charset=utf-8", "SOAPAction": f'"{_NS}/{operation}"'}
         client = self._client or httpx.Client(timeout=self.timeout_seconds)
         own = self._client is None
         try:
@@ -127,7 +214,7 @@ class CoreClient:
     def _ensure_session(self, force: bool = False) -> str:
         with self._lock:
             now = time.monotonic()
-            if not force and self._token and now < self._token_expires_at - 10:
+            if not force and self._token and now < self._token_expires_at - 10 and self._session_calls < 24:
                 return self._token
             corr = str(uuid.uuid4())
             body = (
@@ -138,23 +225,37 @@ class CoreClient:
             )
             root = self._post("Login", body, corr, session_token=None)
             tok = _find_text(root, "SessionToken")
-            ttl = float(_find_text(root, "ExpiresInSeconds") or "120")
+            ttl = float(_find_text(root, "ExpiresInSeconds") or "300")
             if not tok:
                 raise SoapFaultError("AUTH_FAILED", "No session token returned")
             self._token = tok
             self._token_expires_at = time.monotonic() + ttl
+            self._session_calls = 0
             return tok
 
     def _call_authed(self, operation: str, body_xml: str, correlation_id: str | None = None) -> Any:
         corr = correlation_id or str(uuid.uuid4())
         tok = self._ensure_session(force=False)
+        body = self._with_session_token(body_xml, tok)
         try:
-            return self._post(operation, body_xml, corr, session_token=tok)
+            root = self._post(operation, body, corr)
+            self._session_calls += 1
+            return root
         except SoapFaultError as exc:
             if exc.code in ("SESSION_EXPIRED", "INVALID_SESSION"):
                 tok = self._ensure_session(force=True)
-                return self._post(operation, body_xml, corr, session_token=tok)
+                root = self._post(operation, self._with_session_token(body_xml, tok), corr)
+                self._session_calls += 1
+                return root
             raise
+
+    @staticmethod
+    def _with_session_token(body_xml: str, token: str) -> str:
+        end = body_xml.find(">")
+        if end < 0:
+            raise ValueError("invalid SOAP operation body")
+        value = f"<core:SessionToken>{xml_escape(token)}</core:SessionToken>"
+        return body_xml[:end + 1] + value + body_xml[end + 1:]
 
     def submit_decision(
         self,
@@ -169,16 +270,15 @@ class CoreClient:
         body = (
             f"<core:SubmitClaimDecision>"
             f"<core:ClaimId>{xml_escape(claim_id)}</core:ClaimId>"
-            f"<core:PolicyNumber>{xml_escape(policy_number)}</core:PolicyNumber>"
-            f"<core:DecisionVersion>{decision_version}</core:DecisionVersion>"
-            f"<core:Decision>{xml_escape(decision)}</core:Decision>"
+            f"<core:Decision>{xml_escape(decision.upper())}</core:Decision>"
             f"<core:PayableAmount>{xml_escape(payable_amount or '0.00')}</core:PayableAmount>"
-            f"<core:IdempotencyKey>{xml_escape(idempotency_key)}</core:IdempotencyKey>"
+            f"<core:Remarks></core:Remarks>"
+            f"<core:RequestId>{xml_escape(idempotency_key)}</core:RequestId>"
             f"</core:SubmitClaimDecision>"
         )
         root = self._call_authed("SubmitClaimDecision", body, correlation_id=correlation_id)
         return {
-            "core_reference": _find_text(root, "CoreReference"),
+            "core_reference": _find_text(root, "ReferenceNumber"),
             "duplicate": (_find_text(root, "Duplicate") or "false").casefold() == "true",
             "status": _find_text(root, "Status") or "RECEIVED",
         }
@@ -190,6 +290,7 @@ class CoreClient:
             "claim_id": claim_id,
             "core_status": _find_text(root, "Status"),
             "core_payable": _find_text(root, "PayableAmount"),
+            "core_reference": _find_text(root, "ReferenceNumber"),
             "reason": _find_text(root, "Reason"),
         }
 
@@ -198,17 +299,20 @@ class CoreClient:
         root = self._call_authed("GetPolicy", body, correlation_id=correlation_id)
         return {
             "policy_number": _find_text(root, "PolicyNumber") or policy_number,
-            "plan_name": _find_text(root, "PlanName"),
+            "plan_name": _find_text(root, "Plan") or _find_text(root, "PlanName"),
             "member_name": _find_text(root, "MemberName"),
-            "member_dob": _find_text(root, "MemberDob"),
+            "member_dob": _find_text(root, "DateOfBirth") or _find_text(root, "MemberDob"),
+            "member_age": _find_text(root, "Age"),
+            "member_gender": _find_text(root, "Gender"),
             "sum_insured": _find_text(root, "SumInsured"),
-            "start_date": _find_text(root, "StartDate") or None,
+            "start_date": _find_text(root, "FirstPolicyStartDate") or _find_text(root, "StartDate") or None,
             "end_date": _find_text(root, "EndDate") or None,
-            "policy_status": _find_text(root, "Status") or "ACTIVE",
+            "policy_status": _find_text(root, "Status") or None,
         }
 
 
 def _soap_mode() -> str:
+    _load_soap_settings()
     mode = os.getenv("SOAP_MODE", "mock").strip().casefold()
     if mode not in {"mock", "http"}:
         raise RuntimeError("SOAP_MODE_UNSUPPORTED")
@@ -401,24 +505,30 @@ def refresh_core_status(client: CoreClient | None = None) -> int:
 
 
 def sync_policies(client: CoreClient | None = None) -> int:
-    cli = client or CoreClient()
+    cli = client or policy_source()
+    source_fp = cli.fingerprint() if hasattr(cli, "fingerprint") else "http"
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     db = database.connect()
     try:
         rows = db.execute(
-            """SELECT DISTINCT c.policy_number FROM claims c
-               LEFT JOIN core_policies cp ON cp.policy_number = c.policy_number
-               WHERE cp.policy_number IS NULL OR cp.fetched_at < ?
-               LIMIT 20""",
-            (cutoff,),
+            """SELECT upper(trim(c.policy_number)) AS policy_number, cp.next_attempt_at
+               FROM claims c LEFT JOIN core_policies cp ON upper(trim(cp.policy_number)) = upper(trim(c.policy_number))
+               WHERE cp.policy_number IS NULL OR cp.source_fingerprint IS NULL OR cp.source_fingerprint != ? OR ((cp.lookup_status='error' AND (cp.next_attempt_at IS NULL OR cp.next_attempt_at <= ?)) OR cp.fetched_at < ?)
+               GROUP BY upper(trim(c.policy_number)) ORDER BY cp.next_attempt_at IS NOT NULL, cp.next_attempt_at""",
+            (source_fp, database.utcnow(), cutoff),
         ).fetchall()
     finally:
         db.close()
     synced = 0
-    sim = 1 if os.getenv("SOAP_SIMULATED_CORE", "false").casefold() in {"1", "true", "yes"} else 0
+    sim = 1 if os.getenv("SOAP_MODE", "mock").casefold() == "mock" or os.getenv("SOAP_SIMULATED_CORE", "false").casefold() in {"1", "true", "yes"} else 0
     for r in rows:
-        pol = r["policy_number"]
+        pol = str(r["policy_number"]).strip().upper()
         corr = str(uuid.uuid4())
+        db = database.connect()
+        try:
+            previous_row = db.execute("SELECT * FROM core_policies WHERE upper(trim(policy_number))=?", (pol,)).fetchone()
+            previous = dict(previous_row) if previous_row else {}
+        finally: db.close()
         try:
             data = cli.get_policy(pol, correlation_id=corr)
             db = database.connect()
@@ -426,36 +536,82 @@ def sync_policies(client: CoreClient | None = None) -> int:
                 db.execute(
                     """INSERT OR REPLACE INTO core_policies(
                         policy_number, lookup_status, plan_name, member_name, member_dob,
-                        sum_insured, start_date, end_date, policy_status, simulated,
-                        correlation_id, fetched_at
-                    ) VALUES (?, 'found', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        member_age, member_gender, sum_insured, start_date, end_date, policy_status, simulated,
+                        correlation_id, fetched_at, error_code, attempts, next_attempt_at, source_fingerprint
+                    ) VALUES (?, 'found', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?)""",
                     (
                         pol, data.get("plan_name"), data.get("member_name"), data.get("member_dob"),
-                        data.get("sum_insured"), data.get("start_date"), data.get("end_date"),
-                        data.get("policy_status"), sim, corr, database.utcnow(),
+                        data.get("member_age"), data.get("member_gender"), data.get("sum_insured"), data.get("start_date"), data.get("end_date"),
+                        data.get("policy_status"), sim, corr, database.utcnow(), source_fp,
                     ),
                 )
                 db.commit()
             finally:
                 db.close()
             synced += 1
-        except SoapFaultError as exc:
-            if exc.code == "POLICY_NOT_FOUND":
+            changed = {k: {"before": previous.get(k), "after": data.get(k)} for k in ("plan_name","member_name","member_dob","member_age","member_gender","sum_insured","start_date","end_date","policy_status") if previous.get(k) != data.get(k)}
+            if changed: _reevaluate_ready_claims(pol, changed)
+        except (SoapFaultError, PolicyNotFound) as exc:
+            code = getattr(exc, "code", "POLICY_NOT_FOUND")
+            if code == "POLICY_NOT_FOUND":
                 db = database.connect()
                 try:
                     db.execute(
                         """INSERT OR REPLACE INTO core_policies(
-                            policy_number, lookup_status, simulated, correlation_id, fetched_at
-                        ) VALUES (?, 'not_found', ?, ?, ?)""",
-                        (pol, sim, corr, database.utcnow()),
+                            policy_number, lookup_status, simulated, correlation_id, fetched_at, error_code, attempts, next_attempt_at, source_fingerprint
+                        ) VALUES (?, 'not_found', ?, ?, ?, 'POLICY_NOT_FOUND', 1, NULL, ?)""",
+                        (pol, sim, corr, database.utcnow(), source_fp),
                     )
                     db.commit()
                 finally:
                     db.close()
                 synced += 1
-        except Exception:
-            continue
+            else:
+                db = database.connect()
+                try:
+                    attempts = 1
+                    next_at = (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat()
+                    db.execute("""INSERT OR REPLACE INTO core_policies(policy_number,lookup_status,simulated,correlation_id,fetched_at,error_code,attempts,next_attempt_at,source_fingerprint)
+                                  VALUES (?, 'error', ?, ?, ?, ?, ?, ?, ?)""", (pol, sim, corr, database.utcnow(), code, attempts, next_at, source_fp))
+                    db.commit()
+                finally:
+                    db.close()
+        except Exception as exc:
+            db = database.connect()
+            try:
+                old = db.execute("SELECT attempts FROM core_policies WHERE upper(trim(policy_number))=?", (pol,)).fetchone()
+                attempts = (int(old["attempts"] or 0) if old else 0) + 1
+                wait = min(3600, 2 ** min(attempts, 12))
+                next_at = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat()
+                db.execute("""INSERT OR REPLACE INTO core_policies(policy_number,lookup_status,simulated,correlation_id,fetched_at,error_code,attempts,next_attempt_at,source_fingerprint)
+                              VALUES (?, 'error', ?, ?, ?, ?, ?, ?, ?)""", (pol, sim, corr, database.utcnow(), type(exc).__name__, attempts, next_at, source_fp))
+                db.commit()
+            finally:
+                db.close()
     return synced
+
+
+def _reevaluate_ready_claims(policy_number: str, changed: dict[str, Any]) -> None:
+    from copilot.evaluate import evaluate_claim
+    from copilot.worker import _read_stored_file
+    db = database.connect()
+    audits: list[tuple[str, dict[str, Any]]] = []
+    try:
+        claims = db.execute("SELECT claim_id, policy_number, result_json FROM claims WHERE upper(trim(policy_number))=? AND status='ready'", (policy_number,)).fetchall()
+        for claim in claims:
+            rows = [dict(row) for row in db.execute("SELECT * FROM stored_files WHERE claim_id=?", (claim["claim_id"],)).fetchall()]
+            docs = [_read_stored_file(row) for row in rows]
+            hashes = [row["sha256"] for row in rows]
+            before = json.loads(claim["result_json"] or "{}")
+            result, details, decision = evaluate_claim(claim["claim_id"], policy_number, docs, hashes, files=rows, record_fingerprints=False)
+            db.execute("UPDATE claims SET result_json=?, details_json=?, updated_at=?, recommendation_at=? WHERE claim_id=?",
+                       (json.dumps(result, default=str), json.dumps(details, default=str), database.utcnow(), database.utcnow(), claim["claim_id"]))
+            audits.append((claim["claim_id"], {"changed_fields": changed,
+                "decision_before": before.get("decision"), "decision_after": decision.decision}))
+        db.commit()
+    finally: db.close()
+    for claim_id, payload in audits:
+        database.append_audit(claim_id, "system", "core-policy-sync", payload)
 
 
 def reconcile(claim_id: str) -> dict[str, Any] | None:
@@ -530,8 +686,7 @@ def _integration_loop() -> None:
 
 def start_integration() -> None:
     global _integration_thread
-    if os.getenv("SOAP_MODE", "mock").strip().casefold() != "http":
-        return
+    _load_soap_settings()
     if _integration_thread and _integration_thread.is_alive():
         return
     _integration_stop.clear()

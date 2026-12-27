@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import difflib
 from calendar import monthrange
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -59,6 +60,15 @@ class PlanDefinition:
     non_payable_keywords: tuple[str, ...]
     non_payable_clause: ClauseRef | None
     accident_keywords: tuple[str, ...]
+    day_care_procedures: tuple[str, ...] = ()
+    effective_from: str | None = None
+    effective_to: str | None = None
+    day_care_enabled: bool = False
+    day_care_clause: ClauseRef | None = None
+    non_network_copay_percent: Decimal = Decimal("0")
+    network_copay_clause: ClauseRef | None = None
+    copay_total_cap_percent: Decimal = Decimal("100")
+    sum_insured_clause: ClauseRef | None = None
     unresolved_rules: tuple[str, ...] = ()
     citations: tuple[ClauseRef, ...] = field(default_factory=tuple)
 
@@ -68,17 +78,25 @@ def _resolve_clause(clauses: list[dict[str, Any]], section: str | None, fallback
         return None
     for item in clauses:
         if str(item.get("section", "")) == str(section):
+            quote = str(item.get("quote") or "").strip()
+            if not quote:
+                return None
             return ClauseRef(
                 document=str(item.get("document") or fallback_doc),
                 page=int(item.get("page") or 1),
                 section=str(section),
-                quote=str(item.get("quote") or ""),
+                quote=quote,
             )
-    return ClauseRef(document=fallback_doc, page=1, section=str(section), quote=f"Section {section}")
+    return None
 
 
-def load_plan(plan: str, root: Path | None = None) -> PlanDefinition | None:
-    base = (root or POLICIES_ROOT) / plan / "v1"
+def load_plan(
+    plan: str,
+    root: Path | None = None,
+    version: str = "v1",
+) -> PlanDefinition | None:
+    plan_root = (root or POLICIES_ROOT) / plan
+    base = plan_root / version
     rules_path = base / "rules.yaml"
     if not rules_path.is_file():
         return None
@@ -86,33 +104,54 @@ def load_plan(plan: str, root: Path | None = None) -> PlanDefinition | None:
     data = yaml.safe_load(raw_text) or {}
     sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
     clauses_path = base / "clauses.json"
+    if not clauses_path.is_file():
+        clauses_path = plan_root / "clauses.json"
     clauses: list[dict[str, Any]] = []
+    c_data: dict[str, Any] = {}
     doc_name = f"{plan}_policy_wording.pdf"
     if clauses_path.is_file():
         c_data = json.loads(clauses_path.read_text(encoding="utf-8"))
         clauses = list(c_data.get("clauses") or [])
         doc_name = str(c_data.get("document") or doc_name)
+    unresolved: list[str] = []
+    source_pdf = (root or POLICIES_ROOT) / f"{plan}_policy_wording.pdf"
+    indexed_hash = c_data.get("source_sha256") if clauses_path.is_file() else None
+    if indexed_hash and source_pdf.is_file() and indexed_hash != hashlib.sha256(source_pdf.read_bytes()).hexdigest():
+        unresolved.append("CLAUSE_INDEX_STALE")
 
     rr = data.get("room_rent") or {}
     sl = (data.get("claim_sub_limits") or {}).get("cataract") or {}
     cp = data.get("copay") or {}
+    network_cp = data.get("non_network_copay") or {}
+    day_care = data.get("day_care") or {}
     wp = data.get("waiting_periods") or {}
     wp_init = wp.get("initial_30_days") or {}
     wp_spec = wp.get("specific_24_months") or {}
     np_cfg = data.get("non_payable_items") or {}
 
-    cov_ref = _resolve_clause(clauses, data.get("coverage_clause"), doc_name)
-    room_ref = _resolve_clause(clauses, rr.get("room_clause"), doc_name)
-    prop_ref = _resolve_clause(clauses, rr.get("proportion_clause"), doc_name)
-    cat_ref = _resolve_clause(clauses, sl.get("clause"), doc_name)
-    copay_ref = _resolve_clause(clauses, cp.get("clause"), doc_name)
-    wp_init_ref = _resolve_clause(clauses, wp_init.get("clause"), doc_name)
-    wp_spec_ref = _resolve_clause(clauses, wp_spec.get("clause"), doc_name)
-    np_ref = _resolve_clause(clauses, np_cfg.get("clause"), doc_name)
+    def resolve(rule: str, section: Any, configured: bool = True) -> ClauseRef | None:
+        if section is None:
+            if configured: unresolved.append(f"UNCITED_CLAUSE:{rule}:missing")
+            return None
+        ref = _resolve_clause(clauses, str(section), doc_name)
+        if ref is None: unresolved.append(f"UNCITED_CLAUSE:{rule}:{section}")
+        return ref
+
+    cov_ref = resolve("coverage", data.get("coverage_clause"))
+    room_ref = resolve("room_rent", rr.get("room_clause"), bool(rr))
+    prop_ref = resolve("room_proportion", rr.get("proportion_clause"), bool(rr.get("linked_charge_groups")))
+    cat_ref = resolve("cataract", sl.get("clause"), sl.get("amount_per_eye") is not None)
+    copay_ref = resolve("copay", cp.get("clause"), cp.get("percent") is not None)
+    wp_init_ref = resolve("waiting_initial", wp_init.get("clause"), int(wp_init.get("days", 0)) > 0)
+    wp_spec_ref = resolve("waiting_specific", wp_spec.get("clause"), bool(wp_spec.get("diagnoses")))
+    np_ref = resolve("non_payable", np_cfg.get("clause"), bool(np_cfg.get("keywords")))
+    day_care_ref = resolve("day_care", day_care.get("clause"), bool(day_care.get("enabled")))
+    network_cp_ref = resolve("non_network_copay", network_cp.get("clause"), network_cp.get("percent") is not None)
+    si_ref = resolve("sum_insured", data.get("sum_insured_clause"), data.get("sum_insured_clause") is not None)
 
     all_refs = tuple(
         dict.fromkeys(
-            r for r in (cov_ref, room_ref, prop_ref, cat_ref, copay_ref, wp_init_ref, wp_spec_ref, np_ref) if r is not None
+            r for r in (cov_ref, room_ref, prop_ref, cat_ref, copay_ref, wp_init_ref, wp_spec_ref, np_ref, day_care_ref, network_cp_ref, si_ref) if r is not None
         )
     )
 
@@ -142,22 +181,108 @@ def load_plan(plan: str, root: Path | None = None) -> PlanDefinition | None:
         non_payable_keywords=tuple(str(k).casefold() for k in (np_cfg.get("keywords") or [])),
         non_payable_clause=np_ref,
         accident_keywords=tuple(str(k).casefold() for k in (data.get("accident_keywords") or [])),
+        day_care_procedures=tuple(str(k).casefold() for k in (data.get("day_care_procedures") or [])),
+        effective_from=str(data.get("effective_from")) if data.get("effective_from") else None,
+        effective_to=str(data.get("effective_to")) if data.get("effective_to") else None,
+        day_care_enabled=bool(day_care.get("enabled")),
+        day_care_clause=day_care_ref,
+        non_network_copay_percent=Decimal(str(network_cp.get("percent", "0"))),
+        network_copay_clause=network_cp_ref,
+        copay_total_cap_percent=Decimal(str(data.get("copay_total_cap_percent", "100"))),
+        sum_insured_clause=si_ref,
+        unresolved_rules=tuple(dict.fromkeys(unresolved)),
         citations=all_refs,
     )
 
 
-def plan_for_name(plan_name: str | None, root: Path | None = None) -> PlanDefinition | None:
+def _registry_entries(root: Path | None = None) -> list[dict[str, Any]]:
+    registry_path = (root or POLICIES_ROOT) / "registry.yaml"
+    if not registry_path.is_file():
+        return []
+    raw = yaml.safe_load(registry_path.read_text(encoding="utf-8")) or {}
+    entries = raw.get("versions") if isinstance(raw, dict) else None
+    return [entry for entry in entries or [] if isinstance(entry, dict)]
+
+
+def _registry_date(value: Any) -> date | None:
+    if value in (None, ""):
+        return None
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def load_plan_for_date(
+    plan: str,
+    admission_date: date | str,
+    root: Path | None = None,
+) -> PlanDefinition | None:
+    try:
+        admitted = admission_date if isinstance(admission_date, date) else date.fromisoformat(str(admission_date))
+    except (TypeError, ValueError):
+        return None
+    entries = [entry for entry in _registry_entries(root) if entry.get("plan") == plan]
+    if not entries:
+        return load_plan(plan, root=root)
+    selected: list[dict[str, Any]] = []
+    for entry in entries:
+        start = _registry_date(entry.get("effective_from"))
+        end = _registry_date(entry.get("effective_to"))
+        if (start is None or admitted >= start) and (end is None or admitted <= end):
+            selected.append(entry)
+    if len(selected) != 1:
+        return None
+    entry = selected[0]
+    definition = load_plan(plan, root=root, version=str(entry.get("version") or ""))
+    if definition is None:
+        return None
+    from dataclasses import replace
+    return replace(
+        definition,
+        effective_from=str(entry["effective_from"]) if entry.get("effective_from") else None,
+        effective_to=str(entry["effective_to"]) if entry.get("effective_to") else None,
+    )
+
+
+def _latest_plan(plan: str, root: Path | None = None) -> PlanDefinition | None:
+    entries = [entry for entry in _registry_entries(root) if entry.get("plan") == plan]
+    if not entries:
+        return load_plan(plan, root=root)
+    entry = max(entries, key=lambda item: _registry_date(item.get("effective_from")) or date.min)
+    definition = load_plan(plan, root=root, version=str(entry.get("version") or ""))
+    if definition is None:
+        return None
+    from dataclasses import replace
+    return replace(
+        definition,
+        effective_from=str(entry["effective_from"]) if entry.get("effective_from") else None,
+        effective_to=str(entry["effective_to"]) if entry.get("effective_to") else None,
+    )
+
+
+def plan_for_name(
+    plan_name: str | None,
+    root: Path | None = None,
+    admission_date: date | str | None = None,
+) -> PlanDefinition | None:
     key = _letters_only(plan_name)
     if not key:
         return None
+    matches: list[tuple[float, str]] = []
     for plan_id in ("smart", "family", "senior"):
-        pdef = load_plan(plan_id, root=root)
+        pdef = _latest_plan(plan_id, root=root)
         if pdef is None:
             continue
         for candidate in pdef.plan_names:
             ck = _letters_only(candidate)
-            if ck and (ck in key or key in ck):
-                return pdef
+            if ck and ck in key:
+                return load_plan_for_date(plan_id, admission_date, root) if admission_date is not None else pdef
+            if ck:
+                matches.append((difflib.SequenceMatcher(None, key, ck).ratio(), plan_id))
+    matches.sort(key=lambda item: item[0], reverse=True)
+    if matches and matches[0][0] >= 0.85 and (len(matches) == 1 or matches[0][0] - matches[1][0] >= 0.1):
+        return load_plan_for_date(matches[0][1], admission_date, root) if admission_date is not None else _latest_plan(matches[0][1], root)
     return None
 
 
@@ -166,6 +291,10 @@ def _is_non_payable(desc: str, category: str, plan: PlanDefinition) -> bool:
         return True
     low = desc.casefold()
     return any(k in low for k in plan.non_payable_keywords)
+
+
+def _contains_phrase(text: str, phrase: str) -> bool:
+    return bool(re.search(r"\b" + re.escape(phrase).replace(r"\ ", r"\s+") + r"\b", text, re.I))
 
 
 def adjudicate_plan(facts: ClaimFacts, plan: PlanDefinition) -> Decision:
@@ -179,12 +308,19 @@ def adjudicate_plan(facts: ClaimFacts, plan: PlanDefinition) -> Decision:
     adm_field = facts.fields.get("admission_date")
     adm_val = adm_field.value if adm_field else None
     start_val = ctx.get("policy_start_date")
-    is_accident = bool(ctx.get("accident")) or any(k in str(ctx.get("history") or "").casefold() for k in plan.accident_keywords)
+    accident_text = " ".join(str(ctx.get(k) or "") for k in ("history", "procedure")) + " " + dx_text
+    is_accident = bool(ctx.get("accident")) or any(_contains_phrase(accident_text.casefold(), k) for k in plan.accident_keywords)
+    claim_type = str(ctx.get("claim_type") or "inpatient").casefold()
+    if claim_type not in {"inpatient", "daycare"}:
+        claim_type = "inpatient"
+    reasons.append("CLAIM_TYPE_DAYCARE" if claim_type == "daycare" else "CLAIM_TYPE_INPATIENT")
+    day_care_active = plan.day_care_enabled and claim_type == "daycare"
 
     # 1. Waiting periods
     waiting_reject = False
     waiting_clause = None
-    specific_match = next((d for d in plan.specific_waiting_diagnoses if d in dx_text or d in proc_text), None)
+    specific_text = dx_text + " " + proc_text
+    specific_match = next((d for d in plan.specific_waiting_diagnoses if _contains_phrase(specific_text, d)), None)
     if specific_match:
         if not adm_val or not start_val:
             reasons.append(f"POLICY_CONTEXT_UNAVAILABLE:waiting_period:{specific_match}")
@@ -210,6 +346,26 @@ def adjudicate_plan(facts: ClaimFacts, plan: PlanDefinition) -> Decision:
         elif not start_val:
             reasons.append("POLICY_CONTEXT_UNAVAILABLE:waiting_period:initial_30_days")
 
+    dis_field = facts.fields.get("discharge_date")
+    if adm_val and dis_field and dis_field.value:
+        try:
+            if (
+                date.fromisoformat(str(adm_val)) == date.fromisoformat(str(dis_field.value))
+                and not day_care_active
+                and not any(_contains_phrase(dx_text + " " + proc_text, item) for item in plan.day_care_procedures)
+            ):
+                reasons.append("HOSPITALISATION_UNDER_24H_REVIEW")
+        except ValueError:
+            pass
+    created = ctx.get("claim_created_at")
+    if created and dis_field and dis_field.value:
+        try:
+            submitted = date.fromisoformat(str(created)[:10])
+            discharged = date.fromisoformat(str(dis_field.value))
+            if (submitted - discharged).days > 30: reasons.append("LATE_SUBMISSION_REVIEW")
+        except ValueError:
+            pass
+
     # 2. Room limit
     room_type = str(ctx.get("room_type") or "room").casefold()
     is_icu = room_type == "icu"
@@ -232,11 +388,20 @@ def adjudicate_plan(facts: ClaimFacts, plan: PlanDefinition) -> Decision:
     room_ratio = Decimal("1")
     if room_limit is not None and room_rate is not None and room_rate > room_limit:
         room_ratio = room_limit / room_rate
+    room_lines = [line for line in facts.lines if line.category in {"room", "icu"}]
+    if room_lines and room_rate is None and not day_care_active:
+        reasons.append("POLICY_CONTEXT_UNAVAILABLE:room_rate")
+    if ctx.get("room_rate_conflicts"):
+        reasons.append("EXTRACTION_UNCERTAIN:room_rate")
 
     # 3. Per-line calculation
-    total_billed = sum((l.amount for l in facts.lines), Decimal("0.00")).quantize(CENT, rounding=ROUND_HALF_UP)
+    total_billed = sum((l.amount for l in facts.lines if l.amount is not None), Decimal("0.00")).quantize(CENT, rounding=ROUND_HALF_UP)
     line_allowed: list[Decimal] = []
+    priced_lines = []
     for line in facts.lines:
+        if line.amount is None:
+            continue
+        priced_lines.append(line)
         allowed = line.amount
         if _is_non_payable(line.description, line.category, plan):
             steps.append(
@@ -249,17 +414,30 @@ def adjudicate_plan(facts: ClaimFacts, plan: PlanDefinition) -> Decision:
                 )
             )
             allowed = Decimal("0.00")
-        elif line.category in plan.linked_charge_groups and room_ratio < Decimal("1"):
-            adj = (allowed * room_ratio).quantize(CENT, rounding=ROUND_HALF_UP)
-            steps.append(
-                CalculationStep(
-                    "room_rent_proportion",
-                    line.description,
-                    {"billed": allowed, "room_rate": room_rate, "room_limit": room_limit, "ratio": room_ratio.quantize(Decimal("0.0001"))},
-                    adj,
-                    plan.proportion_clause.as_dict() if plan.proportion_clause else None,
+        elif line.category in plan.linked_charge_groups and not day_care_active:
+            line_ratio = room_ratio
+            line_limit = room_limit
+            line_rate_raw = (ctx.get("room_rates_by_line") or {}).get(line.description) if line.category in {"room", "icu"} else None
+            line_rate = Decimal(str(line_rate_raw)) if line_rate_raw is not None else room_rate
+            if line.category == "icu":
+                line_limit = ((si * plan.room_icu_percent_si / Decimal("100")) if si is not None and plan.room_icu_percent_si is not None else plan.room_icu_limit_per_day)
+                if line_limit is not None and line_rate is not None and line_rate > line_limit:
+                    line_ratio = line_limit / line_rate
+            elif line.category == "room" and line_limit is not None and line_rate is not None and line_rate > line_limit:
+                line_ratio = line_limit / line_rate
+            if ctx.get("room_rate_conflicts"):
+                line_ratio = Decimal("1")
+            adj = (allowed * line_ratio).quantize(CENT, rounding=ROUND_HALF_UP) if line_ratio < Decimal("1") else allowed
+            if line_ratio < Decimal("1"):
+                steps.append(
+                    CalculationStep(
+                        "room_rent_proportion",
+                        line.description,
+                        {"billed": allowed, "room_rate": line_rate, "room_limit": line_limit, "ratio": line_ratio.quantize(Decimal("0.0001")), "normal_room_ratio": room_ratio.quantize(Decimal("0.0001")), "icu_ratio": line_ratio if line.category == "icu" else Decimal("1"), "room_rate_source": ctx.get("room_rate_source")},
+                        adj,
+                        plan.proportion_clause.as_dict() if plan.proportion_clause else None,
+                    )
                 )
-            )
             allowed = adj
         if waiting_reject and allowed > 0:
             steps.append(
@@ -294,41 +472,97 @@ def adjudicate_plan(facts: ClaimFacts, plan: PlanDefinition) -> Decision:
             line_allowed = [(a * scale).quantize(CENT, rounding=ROUND_HALF_UP) for a in line_allowed]
             running_total = cap.quantize(CENT, rounding=ROUND_HALF_UP)
 
-    # 5. Co-pay
-    apply_copay = False
+    # 5. Co-pay. M7 network co-pay stacks with age co-pay, subject to the ruleset cap.
+    age_percent = Decimal("0")
     if plan.copay_percent > 0 and running_total > 0:
         if plan.copay_min_age is None:
-            apply_copay = True
+            age_percent = plan.copay_percent
         else:
             age = ctx.get("member_age")
             if age is not None:
                 try:
-                    apply_copay = int(age) >= plan.copay_min_age
+                    if int(age) >= plan.copay_min_age:
+                        age_percent = plan.copay_percent
                 except (TypeError, ValueError):
                     reasons.append("POLICY_CONTEXT_UNAVAILABLE:copay_age")
             else:
                 reasons.append("POLICY_CONTEXT_UNAVAILABLE:copay_age")
-    if apply_copay:
-        after_copay = (running_total * (Decimal("100") - plan.copay_percent) / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
-        steps.append(
-            CalculationStep(
-                "copay",
-                f"Co-pay ({plan.copay_percent}%)",
-                {"allowed": running_total, "percent": plan.copay_percent},
-                after_copay,
-                plan.copay_clause.as_dict() if plan.copay_clause else None,
-            )
-        )
-        scale = after_copay / running_total if running_total > 0 else Decimal("0")
+
+    network_percent = Decimal("0")
+    network_known = ctx.get("network_status")
+    if plan.non_network_copay_percent > 0 and running_total > 0:
+        if network_known is False:
+            network_percent = plan.non_network_copay_percent
+        elif network_known is not True:
+            reasons.append("POLICY_CONTEXT_UNAVAILABLE:network_status")
+
+    copay_base = running_total
+    copay_cap = plan.copay_total_cap_percent
+    applied_network_percent = min(
+        network_percent,
+        max(Decimal("0"), copay_cap - age_percent),
+    )
+    total_copay_percent = min(copay_cap, age_percent + applied_network_percent)
+
+    if age_percent > 0:
+        after_age_copay = (copay_base * (Decimal("100") - age_percent) / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
+        steps.append(CalculationStep(
+            "copay",
+            f"Age co-pay ({age_percent}%)",
+            {"allowed": copay_base, "percent": age_percent, "age_percent": age_percent},
+            after_age_copay,
+            plan.copay_clause.as_dict() if plan.copay_clause else None,
+        ))
+        scale = after_age_copay / running_total if running_total > 0 else Decimal("0")
         line_allowed = [(a * scale).quantize(CENT, rounding=ROUND_HALF_UP) for a in line_allowed]
-        running_total = after_copay
+        running_total = after_age_copay
+
+    if applied_network_percent > 0:
+        after_all_copays = (copay_base * (Decimal("100") - total_copay_percent) / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
+        effective_network_percent = (
+            (applied_network_percent * Decimal("100") / (Decimal("100") - age_percent)).quantize(Decimal("0.0001"))
+            if age_percent < Decimal("100") else Decimal("0")
+        )
+        steps.append(CalculationStep(
+            "network_copay",
+            f"Non-network co-pay ({applied_network_percent}% added; total {total_copay_percent}% of {copay_cap}% cap)",
+            {
+                "allowed": running_total,
+                "requested_percent": network_percent,
+                "applied_percent_points": applied_network_percent,
+                "effective_percent": effective_network_percent,
+                "age_percent": age_percent,
+                "total_copay_percent": total_copay_percent,
+                "total_cap_percent": copay_cap,
+                "network_status": False,
+            },
+            after_all_copays,
+            plan.network_copay_clause.as_dict() if plan.network_copay_clause else None,
+        ))
+        scale = after_all_copays / running_total if running_total > 0 else Decimal("0")
+        line_allowed = [(a * scale).quantize(CENT, rounding=ROUND_HALF_UP) for a in line_allowed]
+        running_total = after_all_copays
+        if network_percent > applied_network_percent:
+            reasons.append("NETWORK_COPAY_TOTAL_CAP_APPLIED")
+
+    available_raw = ctx.get("available_sum_insured", si_raw)
+    available_si = Decimal(str(available_raw)) if available_raw is not None else None
+    if available_si is not None and running_total > available_si:
+        before_cap = running_total
+        running_total = max(Decimal("0.00"), available_si)
+        scale = running_total / before_cap if before_cap > 0 else Decimal("0")
+        line_allowed = [(a * scale).quantize(CENT, rounding=ROUND_HALF_UP) for a in line_allowed]
+        cap_clause = plan.sum_insured_clause
+        steps.append(CalculationStep("sum_insured_cap", "Sum insured cap", {"before_cap": before_cap, "sum_insured": si, "available_sum_insured": available_si}, running_total, cap_clause.as_dict() if cap_clause else None))
+    if available_si is not None and not ctx.get("policy_start_date"):
+        reasons.append("SUM_INSURED_BALANCE_UNVERIFIED")
 
     # 6. Reconcile cents & record line_payable steps
     if line_allowed:
         diff = running_total - sum(line_allowed, Decimal("0.00"))
         if diff != Decimal("0.00"):
             line_allowed[-1] = max(Decimal("0.00"), line_allowed[-1] + diff)
-    for line, pay_ln in zip(facts.lines, line_allowed):
+    for line, pay_ln in zip(priced_lines, line_allowed):
         steps.append(
             CalculationStep(
                 "line_payable",
@@ -339,11 +573,20 @@ def adjudicate_plan(facts: ClaimFacts, plan: PlanDefinition) -> Decision:
             )
         )
 
-    payable: Decimal | None = running_total if facts.lines else None
+    payable: Decimal | None = running_total if priced_lines else None
+    if plan.unresolved_rules:
+        payable = None
     if payable is None:
         reasons.append("INSUFFICIENT_BILL_EVIDENCE")
 
-    if reasons:
+    blocking_reasons = [r for r in reasons if r not in {
+        "SUM_INSURED_BALANCE_UNVERIFIED",
+        "LATE_SUBMISSION_REVIEW",
+        "CLAIM_TYPE_INPATIENT",
+        "CLAIM_TYPE_DAYCARE",
+        "NETWORK_COPAY_TOTAL_CAP_APPLIED",
+    }]
+    if blocking_reasons:
         decision = "query"
     elif payable is None:
         decision = "query"

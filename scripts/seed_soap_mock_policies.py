@@ -44,7 +44,7 @@ def main() -> None:
             "MemberDob": ctx.get("member_dob"),
             "SumInsured": ctx.get("sum_insured"),
             "StartDate": start_dates.get(pol) or "",
-            "Status": "ACTIVE",
+            "Status": ctx.get("policy_status") or "",
         }
 
     out_path = Path(args.out)

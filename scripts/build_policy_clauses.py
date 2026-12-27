@@ -15,7 +15,8 @@ PLAN_FILES = {
     "senior": "senior_policy_wording.pdf",
 }
 
-_SECTION_RE = re.compile(r"^(\d+\.\d+)\s+(.+)$")
+_SECTION_RE = re.compile(r"(?<!\S)(\d+\.\d+)\s+(.+?)(?=(?:\s+\d+\.\d+\s+|$))")
+_TOP_RE = re.compile(r"^\d+\.\s+[A-Z]")
 
 
 def _norm_ws(text: str) -> str:
@@ -41,32 +42,37 @@ def build_plan_clauses(plan: str, pdf_path: Path) -> dict:
                     close()
             lines = [line.strip() for line in text.splitlines() if line.strip()]
             current_sec = None
+            current_title = ""
             current_buf: list[str] = []
+            def flush() -> None:
+                if current_sec and current_buf:
+                    quote = _norm_ws(" ".join(current_buf))
+                    clauses.append({"document": pdf_path.name, "page": page_idx,
+                                    "section": current_sec, "title": current_title,
+                                    "quote": quote})
             for line in lines:
-                m = _SECTION_RE.match(line)
-                if m:
-                    if current_sec and current_buf:
-                        clauses.append(
-                            {
-                                "document": pdf_path.name,
-                                "page": page_idx,
-                                "section": current_sec,
-                                "quote": _norm_ws(" ".join(current_buf)),
-                            }
-                        )
-                    current_sec = m.group(1)
-                    current_buf = [m.group(2)]
+                if _TOP_RE.match(line):
+                    flush()
+                    current_sec = None
+                    current_buf = []
+                    current_title = ""
+                    continue
+                matches = list(_SECTION_RE.finditer(line))
+                if matches:
+                    before = line[:matches[0].start()].strip()
+                    if current_sec and before:
+                        current_buf.append(before)
+                    flush()
+                    for pos, m in enumerate(matches):
+                        if pos:
+                            flush()
+                        current_sec = m.group(1)
+                        text = m.group(2).strip()
+                        current_title = text.split(".", 1)[0][:120]
+                        current_buf = [text]
                 elif current_sec:
                     current_buf.append(line)
-            if current_sec and current_buf:
-                clauses.append(
-                    {
-                        "document": pdf_path.name,
-                        "page": page_idx,
-                        "section": current_sec,
-                        "quote": _norm_ws(" ".join(current_buf)),
-                    }
-                )
+            flush()
     finally:
         close = getattr(pdf, "close", None)
         if close:

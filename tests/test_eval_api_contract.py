@@ -25,7 +25,7 @@ def test_eval_intake_status_url_and_ready_response_contract(tmp_path, monkeypatc
                 "claim_id": "CONTRACT-1",
                 "policy_number": "P-1",
                 "files": ["http://127.0.0.1:8765/C1/bill.pdf"],
-                "network": True,
+                "network": False,
             },
         )
         assert submitted.status_code == 202
@@ -48,6 +48,7 @@ def test_eval_intake_status_url_and_ready_response_contract(tmp_path, monkeypatc
                 "total_billed": "50000.00",
             },
             "fraud_flags": ["total_mismatch"],
+            "claim_type": "inpatient",
         }
         db = database.connect()
         try:
@@ -69,8 +70,10 @@ def test_eval_intake_status_url_and_ready_response_contract(tmp_path, monkeypatc
             "payable_amount",
             "fields",
             "fraud_flags",
+            "claim_type",
         }
         assert payload["result"]["decision"] == "query"
+        assert payload["result"]["claim_type"] == "inpatient"
         assert payload["result"]["payable_amount"] == 43743
         assert set(payload["result"]["fields"]) == {
             "patient_name",
@@ -79,3 +82,13 @@ def test_eval_intake_status_url_and_ready_response_contract(tmp_path, monkeypatc
             "diagnosis",
             "total_billed",
         }
+        db = database.connect()
+        try:
+            intake = db.execute(
+                "SELECT network_status, network_status_source FROM claims WHERE claim_id = ?",
+                ("CONTRACT-1",),
+            ).fetchone()
+            assert intake["network_status"] == 0
+            assert intake["network_status_source"] == "test_hook"
+        finally:
+            db.close()

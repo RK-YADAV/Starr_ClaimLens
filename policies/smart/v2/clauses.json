@@ -1,0 +1,131 @@
+{
+  "plan": "smart",
+  "document": "smart_policy_wording.pdf",
+  "source_sha256": "18bb2133f007adb06f827a7abf31a8015c75c109ad0ed9d014392ecb0f86c3b9",
+  "clauses": [
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "1.1",
+      "title": "Hospitalisation means admission for at least 24 consecutive hours, except day care procedures",
+      "quote": "Hospitalisation means admission for at least 24 consecutive hours, except day care procedures listed in Annexure II."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "1.2",
+      "title": "Network hospital means a hospital empanelled with Starr Health",
+      "quote": "Network hospital means a hospital empanelled with Starr Health."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "1.3",
+      "title": "Sum",
+      "quote": "Sum insured is the maximum amount payable in a policy year."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "2.1",
+      "title": "In-patient treatment: room rent, nursing, doctor and surgeon fees, OT charges, medicines,",
+      "quote": "In-patient treatment: room rent, nursing, doctor and surgeon fees, OT charges, medicines, implants, consumables and diagnostics incurred during hospitalisation, subject to the limits in Section 4."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "3.1",
+      "title": "Initial waiting period",
+      "quote": "Initial waiting period. Expenses for any illness contracted within 30 days of the first policy start date are not payable. This does not apply to accidents."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "3.2",
+      "title": "Specific waiting period",
+      "quote": "Specific waiting period. Treatment of cataract, inguinal hernia, knee replacement, hysterectomy and kidney stones is payable only after 24 months of continuous coverage from the first policy start date."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "4.1",
+      "title": "Room rent limit",
+      "quote": "Room rent limit. Room rent is payable up to 1% of the sum insured per day for a normal room and 2% of the sum insured per day for ICU."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "4.2",
+      "title": "Proportionate deduction",
+      "quote": "Proportionate deduction. If the insured stays in a room with rent above the limit in 4.1, room rent is paid up to the limit, and nursing charges, doctor visit charges, surgeon fees, anaesthetist fees and OT charges are paid in the same proportion as the room rent limit bears to the room rent actually charged. Pharmacy, implants, consumables and diagnostics are not reduced."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "4.3",
+      "title": "Cataract sub-limit",
+      "quote": "Cataract sub-limit. Cataract surgery is paid up to INR 40,000 per eye, inclusive of all charges, after other deductions."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "5.1",
+      "title": "Non-payable items",
+      "quote": "Non-payable items. The following are not payable: admission kit, toiletries, attendant charges, documentation charges, gloves, diet charges for attendant, telephone charges, cosmetic charges."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "5.2",
+      "title": "Cosmetic treatment, self-inflicted injury and treatment outside India are excluded",
+      "quote": "Cosmetic treatment, self-inflicted injury and treatment outside India are excluded."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "6.1",
+      "title": "A co-payment of 10% applies when the insured person is aged 61 or above at admission, after",
+      "quote": "A co-payment of 10% applies when the insured person is aged 61 or above at admission, after all other deductions and sub-limits."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "7.1",
+      "title": "Submit the final bill, discharge summary, prescriptions, investigation reports and the member ID",
+      "quote": "Submit the final bill, discharge summary, prescriptions, investigation reports and the member ID within 30 days of discharge."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "7.2",
+      "title": "The company may seek further documents",
+      "quote": "The company may seek further documents."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "7.3",
+      "title": "Payment is made",
+      "quote": "Payment is made within 30 days of the last document."
+    },
+    {
+      "document": "smart_policy_wording.pdf",
+      "page": 1,
+      "section": "7.4",
+      "title": "Fraud and misrepresentation",
+      "quote": "Fraud and misrepresentation. Claims supported by duplicate, altered or inconsistent documents will be investigated and may be denied."
+    },
+    {
+      "document": "Starr Health M7 Change Request",
+      "page": 1,
+      "section": "M7.1",
+      "quote": "A day-care claim is a treatment finished in under 24 hours that the policy pays without the usual 24-hour hospitalisation rule: cataract surgery, dialysis, chemotherapy, lithotripsy (kidney stones), tonsillectomy and endoscopic procedures. Treat a claim as day-care when the discharge summary says \"day care\" or \"day-care\", or the admission and discharge are on the same date. Room-rent capping and its proportionate deduction do not apply to day-care claims (there is no room stay)."
+    },
+    {
+      "document": "Starr Health M7 Change Request",
+      "page": 1,
+      "section": "M7.2",
+      "quote": "A claim from a hospital outside Starr's network carries a 15% co-pay. Apply it after all other deductions, on top of any age co-pay, and never above 30% co-pay in total."
+    }
+  ]
+}

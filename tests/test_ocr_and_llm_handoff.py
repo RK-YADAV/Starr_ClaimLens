@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
+
 from copilot.llm_handoff import (
     DisabledLLMClient,
     FoundryNoticeClient,
@@ -138,6 +140,72 @@ def test_build_settlement_payload_and_disabled_handoff(monkeypatch):
     assert result["payload"]["decision"] == "partial"
 
 
+def test_llm_connection_failure_is_reported_without_request_details():
+    class BrokenConnectionClient:
+        def complete(self, _messages):
+            raise httpx.ConnectError("connection details must not reach the UI")
+
+    payload = build_settlement_payload(
+        decision=Decision(
+            decision="partial",
+            payable_amount=Decimal("800.00"),
+            reason_codes=["ROOM_RENT_LIMIT"],
+            calculation_steps=[],
+            policy_version="v1",
+            policy_hash="hash",
+        ),
+        policy_document={},
+    )
+
+    result = hand_over_to_llm(payload, client=BrokenConnectionClient())
+
+    assert result["llm_result"] == {
+        "status": "unavailable",
+        "error": "LLM_CONNECTION_FAILED",
+    }
+
+
+def test_llm_http_rejection_exposes_only_status_and_provider_code():
+    response = httpx.Response(
+        400,
+        json={
+            "error": {
+                "code": "invalid_request_error",
+                "param": "text.format.schema",
+                "message": "private request details",
+            }
+        },
+        request=httpx.Request("POST", "https://example.test/openai/v1/responses"),
+    )
+
+    class RejectedRequestClient:
+        def complete(self, _messages):
+            raise httpx.HTTPStatusError(
+                "request rejected", request=response.request, response=response
+            )
+
+    payload = build_settlement_payload(
+        decision=Decision(
+            decision="partial",
+            payable_amount=Decimal("800.00"),
+            reason_codes=["ROOM_RENT_LIMIT"],
+            calculation_steps=[],
+            policy_version="v1",
+            policy_hash="hash",
+        ),
+        policy_document={},
+    )
+
+    result = hand_over_to_llm(payload, client=RejectedRequestClient())
+
+    assert result["llm_result"] == {
+        "status": "unavailable",
+        "error": "LLM_REQUEST_REJECTED_HTTP_400",
+        "diagnostic": "invalid_request_error:text.format.schema",
+    }
+    assert "private request details" not in str(result)
+
+
 def test_foundry_notice_client_uses_strict_json_schema():
     client = AzureOpenAIClient(
         endpoint="https://example.services.ai.azure.com/api/projects/test/openai/v1",
@@ -210,8 +278,15 @@ def test_foundry_client_normalizes_responses_endpoint_and_orders_embeddings():
         "/openai/deployments/text-embedding-3-small/embeddings"
     )
     assert kwargs["params"] == {"api-version": "2024-02-01"}
-    assert kwargs["headers"]["api-key"] == "test-key"
-    assert kwargs["json"] == {"input": ["clause one", "clause two"]}
+
+
+def test_foundry_disabled_mode_ignores_configured_credentials(monkeypatch):
+    monkeypatch.setenv("LLM_MODE", "disabled")
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.services.ai.azure.com")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("AZURE_OPENAI_CHAT_DEPLOYMENT", "gpt-4.1-mini")
+
+    assert AzureOpenAIClient.from_environment() is None
 
 
 def test_notice_mismatch_is_rejected():

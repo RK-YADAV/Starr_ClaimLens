@@ -138,7 +138,7 @@ def _submit_and_poll(
         status = payload.get("status")
         if status == "ready":
             result = payload.get("result")
-            expected_keys = {"decision", "payable_amount", "fields", "fraud_flags"}
+            expected_keys = {"decision", "payable_amount", "fields", "fraud_flags", "claim_type"}
             expected_fields = {
                 "patient_name",
                 "admission_date",
@@ -153,6 +153,7 @@ def _submit_and_poll(
                 or not isinstance(result.get("fields"), dict)
                 or set(result["fields"]) != expected_fields
                 or not isinstance(result.get("fraud_flags"), list)
+                or result.get("claim_type") not in {"inpatient", "daycare"}
             ):
                 raise RuntimeError("ready_response_contract_invalid")
             return {

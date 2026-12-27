@@ -215,7 +215,7 @@ def _get_local_ocr_engine() -> tuple[str | None, Any]:
                     from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
                 except ImportError:
                     return None, None
-            _local_ocr_engine = RapidOCR()
+            _local_ocr_engine = RapidOCR(params={"Global.use_cls": False})
             _local_ocr_engine_name = engine_name
             return engine_name, _local_ocr_engine
     return None, None
@@ -268,8 +268,29 @@ def _deskew_and_group_rows(tokens: list[dict[str, Any]]) -> list[dict[str, Any]]
             row_idx += 1
             row_y = cy
         t["row"] = row_idx
+    tokens.sort(key=lambda t: (t["row"], t["center"][0]))
+    for idx, t in enumerate(tokens, start=1):
         t["line"] = idx
     return tokens
+
+
+def _rows_to_text(tokens: list[dict[str, Any]], gap: float = 0.08) -> str:
+    out: list[str] = []
+    row = None
+    prev = None
+    for index, token in enumerate(tokens):
+        token_row = token.get("row", index + 1)
+        if token_row is None:
+            token_row = index + 1
+        if token_row != row:
+            out.append(str(token.get("text", "")))
+            row = token_row
+        else:
+            bbox, prev_bbox = token.get("bbox") or [0, 0, 0, 0], (prev or {}).get("bbox") or [0, 0, 0, 0]
+            sep = " | " if prev and bbox[0] - prev_bbox[2] > gap else " "
+            out[-1] += sep + str(token.get("text", ""))
+        prev = token
+    return "\n".join(out)
 
 
 def _is_weak_page(
@@ -441,7 +462,7 @@ def _ocr_pdf(
             if eng and rapid_lines and not _is_weak_page(rapid_lines, cfg):
                 confs = [float(line["confidence"]) for line in rapid_lines if line.get("confidence") is not None]
                 mean_conf = sum(confs) / len(confs) if confs else None
-                page_text = "\n".join(line["text"] for line in rapid_lines)
+                page_text = _rows_to_text(rapid_lines)
                 score, band = _score_quality(mean_conf, page_text, cfg)
                 pages.append(OcrPageResult(
                     page=page_number,
@@ -481,12 +502,13 @@ def _ocr_pdf(
             else:
                 pages.append(OcrPageResult(
                     page=page_number,
-                    text="",
+                    text=_rows_to_text(rapid_lines),
                     confidence=None,
                     quality_score=None,
-                    quality_band="unscored",
-                    method="tier2_unavailable",
+                    method="local_rapidocr_weak" if rapid_lines else "tier2_unavailable",
+                    quality_band="low" if rapid_lines else "unscored",
                     dpi=render_dpi,
+                    line_provenance=rapid_lines,
                 ))
     finally:
         close = getattr(document, "close", None)
@@ -527,7 +549,7 @@ def _ocr_image(
     if eng and lines and not _is_weak_page(lines):
         confs = [float(l["confidence"]) for l in lines if l.get("confidence") is not None]
         mean_conf = (sum(confs) / len(confs)) if confs else None
-        page_text = "\n".join(l["text"] for l in lines)
+        page_text = _rows_to_text(lines)
         score, band = _score_quality(mean_conf, page_text)
         return OcrDocumentResult(
             path=str(path),
