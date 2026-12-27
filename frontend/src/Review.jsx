@@ -157,6 +157,10 @@ const traceNames={
   'claim.worker.process':'Worker processing',
   'claim.document.download':'Retrieve source document',
   'claim.document.extract_ocr':'Read and classify document',
+  'claim.soap.submit_decision':'Send decision to core system',
+  'claim.soap.get_claim_status':'Check core claim status',
+  'claim.soap.get_policy':'Fetch policy from core system',
+  'claim.policy.core_record':'Use core policy details',
   'claim.analysis':'Analyze claim',
   'claim.fact_extraction':'Extract claim facts',
   'claim.deterministic_adjudication':'Apply policy and calculate recommendation',
@@ -171,8 +175,22 @@ function traceDetails(attrs={}){
   if(attrs['claim.files.count']!=null)parts.push(`${attrs['claim.files.count']} file(s) submitted`);
   if(attrs['claim.network']!=null)parts.push(attrs['claim.network']?'Network hospital':'Non-network hospital');
   if(attrs['document.index']!=null)parts.push(`Document ${attrs['document.index']}`);
+  if(attrs['document.source_host'])parts.push(`Source ${attrs['document.source_host']}`);
+  if(attrs['document.media_type'])parts.push(attrs['document.media_type']);
+  if(attrs['document.bytes']!=null)parts.push(`${Number(attrs['document.bytes']).toLocaleString()} bytes`);
+  if(attrs['document.sha256_prefix'])parts.push(`SHA-256 ${attrs['document.sha256_prefix']}…`);
   if(attrs['document.classification'])parts.push(title(attrs['document.classification']));
   if(attrs['document.pages']!=null)parts.push(`${attrs['document.pages']} page(s)`);
+  if(attrs['soap.operation'])parts.push(attrs['soap.operation']);
+  if(attrs['soap.correlation_id'])parts.push(`Correlation ${attrs['soap.correlation_id']}`);
+  if(attrs['soap.mode'])parts.push(attrs['soap.mode']==='mock'?'Mock SOAP':'Live SOAP');
+  if(attrs['soap.attempt']!=null)parts.push(`Attempt ${attrs['soap.attempt']}`);
+  if(attrs['soap.response.status'])parts.push(`Core status: ${attrs['soap.response.status']}`);
+  if(attrs['soap.response.duplicate'])parts.push('Idempotent duplicate acknowledgement');
+  if(attrs['policy.lookup_source'])parts.push(`Policy source: ${title(attrs['policy.lookup_source'])}`);
+  if(attrs['policy.lookup_status'])parts.push(`Policy lookup: ${title(attrs['policy.lookup_status'])}`);
+  if(attrs['policy.simulated']!=null)parts.push(attrs['policy.simulated']?'Simulated core data':'Live core data');
+  if(attrs['policy.cache_age_seconds']!=null)parts.push(attrs['policy.cache_age_seconds']<0?'Cache age unknown':`Core data age ${Math.round(attrs['policy.cache_age_seconds']/60)} min`);
   if(attrs['claim.fields.extracted']!=null)parts.push(`${attrs['claim.fields.extracted']} fields extracted`);
   if(attrs['claim.extraction.issues']!=null)parts.push(`${attrs['claim.extraction.issues']} extraction issue(s)`);
   if(attrs['claim.decision'])parts.push(`Recommendation: ${title(attrs['claim.decision'])}`);

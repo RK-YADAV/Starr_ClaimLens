@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -80,7 +80,7 @@ def _collect_duplicate_hashes(claim_id: str, hashes: list[str]) -> list[dict[str
 def apply_core_policy(facts: ClaimFacts, policy_number: str, claim_id: str | None = None) -> dict[str, Any] | None:
     """Merge cached core policy master data into facts without making network calls."""
     policy_number = str(policy_number).strip().upper()
-    soap.lookup_policy_cached(policy_number)
+    soap.lookup_policy_cached(policy_number, claim_id=claim_id)
     db = database.connect()
     try:
         row = db.execute(
@@ -92,6 +92,17 @@ def apply_core_policy(facts: ClaimFacts, policy_number: str, claim_id: str | Non
     if not row:
         return None
     cp = dict(row)
+    if claim_id:
+        fetched_at = datetime.fromisoformat(cp["fetched_at"]) if cp.get("fetched_at") else None
+        age_seconds = max(0, int((datetime.now(timezone.utc) - fetched_at).total_seconds())) if fetched_at else -1
+        with claim_span("claim.policy.core_record", claim_id, attributes={
+            "policy.lookup_status": str(cp.get("lookup_status") or "unknown"),
+            "policy.simulated": bool(cp.get("simulated")),
+            "policy.cache_age_seconds": age_seconds,
+            "soap.correlation_id": str(cp.get("correlation_id") or ""),
+            **({"error.code": str(cp["error_code"])} if cp.get("error_code") else {}),
+        }):
+            pass
     ctx = facts.policy_context
     sources = ctx.setdefault("sources", {})
     if cp["lookup_status"] == "not_found":

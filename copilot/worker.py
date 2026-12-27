@@ -23,7 +23,7 @@ _worker_stop = threading.Event()
 _worker_thread: threading.Thread | None = None
 
 
-def _download(url: str, destination: Path) -> tuple[str, str]:
+def _download(url: str, destination: Path) -> tuple[str, str, int, str]:
     host, port, pinned_ip, path = pinned_destination(url)
     request_path = unquote(path)
     if not request_path.startswith("/"):
@@ -68,7 +68,7 @@ def _download(url: str, destination: Path) -> tuple[str, str]:
             or signature.startswith(b"\x89PNG\r\n\x1a\n")
         ):
             raise ValueError("file_signature_not_supported")
-        return content_type, hashlib.sha256(destination.read_bytes()).hexdigest()
+        return content_type, hashlib.sha256(destination.read_bytes()).hexdigest(), total, host
     finally:
         connection.close()
 
@@ -214,8 +214,11 @@ def _process_claim(claim_id: str) -> None:
                     claim_id,
                     attributes={"document.index": index},
                 ) as span:
-                    media_type, file_hash = _download(url, temporary)
+                    media_type, file_hash, file_bytes, source_host = _download(url, temporary)
                     span.set_attribute("document.media_type", media_type)
+                    span.set_attribute("document.bytes", file_bytes)
+                    span.set_attribute("document.sha256_prefix", file_hash[:12])
+                    span.set_attribute("document.source_host", source_host)
             except Exception as exc:
                 temporary.unlink(missing_ok=True)
                 # The outer worker span records the failure without request URLs or file contents.
@@ -243,6 +246,7 @@ def _process_claim(claim_id: str) -> None:
                     ocr_document, classification = extract_document_with_ocr(final_path)
                     span.set_attribute("document.classification", str(classification))
                     span.set_attribute("document.pages", len(ocr_document.page_tuples))
+                    span.set_attribute("document.bytes", final_path.stat().st_size)
                 pages = ocr_document.page_tuples
                 stored_text = ocr_storage_json(ocr_document)
                 db.execute(

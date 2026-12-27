@@ -148,12 +148,20 @@ def claim_span(
         context=parent_context,
         attributes={"claim.id": claim_id, **(attributes or {})},
     ) as span:
-        yield span
+        try:
+            yield span
+        except Exception as exc:
+            set_span_error(span, getattr(exc, "code", type(exc).__name__))
+            raise
 
 
 def set_span_error(span: Span, error_code: str) -> None:
     span.set_status(StatusCode.ERROR, error_code)
     span.set_attribute("error.code", error_code[:80])
+
+
+def flush_tracing() -> None:
+    _provider.force_flush(timeout_millis=5000)
 
 
 def shutdown_tracing() -> None:

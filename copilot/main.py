@@ -32,7 +32,7 @@ from copilot.models import FIELD_NAMES
 from copilot.pipeline import extract_document_with_ocr, ocr_storage_json, extraction_document
 from copilot import narrative, soap
 from copilot.worker import start_worker, stop_worker
-from copilot.tracing import claim_span, set_claim_trace_parent, shutdown_tracing
+from copilot.tracing import claim_span, flush_tracing, set_claim_trace_parent, shutdown_tracing
 
 
 @asynccontextmanager
@@ -1046,6 +1046,7 @@ def workbench_claim_trace(
 ) -> dict[str, Any]:
     if not database.claim_record(claim_id):
         raise HTTPException(404, "claim_not_found")
+    flush_tracing()
     return {"claim_id": claim_id, "spans": database.trace_for(claim_id)}
 
 

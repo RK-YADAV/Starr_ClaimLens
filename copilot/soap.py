@@ -8,16 +8,19 @@ import random
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 from dotenv import load_dotenv
 
 from copilot import database
+from copilot.tracing import claim_span, set_span_error
 
 
 def _load_soap_settings() -> None:
@@ -96,7 +99,7 @@ def policy_source() -> Any:
     return LocalPolicySource() if _soap_mode() == "mock" else HttpCorePolicySource()
 
 
-def lookup_policy_cached(policy_number: str, max_age_hours: int = 24) -> dict[str, Any] | None:
+def lookup_policy_cached(policy_number: str, max_age_hours: int = 24, claim_id: str | None = None) -> dict[str, Any] | None:
     normalized = str(policy_number).strip().upper()
     db = database.connect()
     try:
@@ -111,12 +114,20 @@ def lookup_policy_cached(policy_number: str, max_age_hours: int = 24) -> dict[st
     if row and row["lookup_status"] == "error" and row["next_attempt_at"] and row["next_attempt_at"] > database.utcnow() and row["source_fingerprint"] == source_fp:
         return dict(row)
     try:
-        data = source.get_policy(normalized, str(uuid.uuid4()))
+        corr = str(uuid.uuid4())
+        context = claim_span("claim.soap.get_policy", claim_id, attributes={
+            "soap.operation": "GetPolicy", "soap.correlation_id": corr,
+            "soap.mode": _soap_mode(), "policy.lookup_source": "live_fetch",
+        }) if claim_id else nullcontext(None)
+        with context as span:
+            data = source.get_policy(normalized, corr)
+            if span is not None:
+                span.set_attribute("policy.lookup_status", "found")
         record = {"policy_number": normalized, "lookup_status": "found", "plan_name": data.get("plan_name"),
                   "member_name": data.get("member_name"), "member_dob": data.get("member_dob"), "sum_insured": data.get("sum_insured"),
                   "member_age": data.get("member_age"), "member_gender": data.get("member_gender"),
                   "start_date": data.get("start_date"), "end_date": data.get("end_date"), "policy_status": data.get("policy_status"),
-                  "simulated": int(_soap_mode() == "mock"), "correlation_id": str(uuid.uuid4()), "fetched_at": database.utcnow(),
+                  "simulated": int(_soap_mode() == "mock"), "correlation_id": corr, "fetched_at": database.utcnow(),
                   "error_code": None, "attempts": 0, "next_attempt_at": None, "source_fingerprint": source_fp}
     except PolicyNotFound:
         record = {"policy_number": normalized, "lookup_status": "not_found", "plan_name": None, "member_name": None, "member_dob": None,
@@ -199,7 +210,9 @@ class CoreClient:
                     resp = client.post(self.endpoint, content=payload.encode("utf-8"), headers=headers)
                     status_code = resp.status_code
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
-                    logger.info("soap op=%s corr=%s status=%s ms=%d", operation, correlation_id, status_code, elapsed_ms)
+                    logger.info("soap op=%s corr=%s attempt=%d/%d endpoint_host=%s status=%s ms=%d",
+                                operation, correlation_id, attempt, self.max_attempts,
+                                urlsplit(self.endpoint).hostname or "unknown", status_code, elapsed_ms)
                     if status_code in (502, 503, 504):
                         last_exc = SoapFaultError(f"HTTP_{status_code}", "Transient HTTP error")
                     else:
@@ -207,6 +220,8 @@ class CoreClient:
                         fault_code = _find_text(root, "ErrorCode")
                         if status_code >= 500 or fault_code:
                             code = fault_code or "SOAP_FAULT"
+                            logger.warning("soap op=%s corr=%s attempt=%d fault_code=%s status=%s",
+                                           operation, correlation_id, attempt, code, status_code)
                             msg = _find_text(root, "faultstring") or ""
                             if code in _NON_RETRYABLE_FAULTS:
                                 raise SoapFaultError(code, msg)
@@ -217,7 +232,9 @@ class CoreClient:
                             return root
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
-                    logger.info("soap op=%s corr=%s status=ERR ms=%d", operation, correlation_id, elapsed_ms)
+                    logger.info("soap op=%s corr=%s attempt=%d/%d endpoint_host=%s status=ERR error=%s ms=%d",
+                                operation, correlation_id, attempt, self.max_attempts,
+                                urlsplit(self.endpoint).hostname or "unknown", type(exc).__name__, elapsed_ms)
                     last_exc = exc
                 if attempt < self.max_attempts:
                     delay = self.backoff_seconds * (2 ** (attempt - 1)) + random.uniform(0, 0.1)
@@ -455,16 +472,24 @@ def deliver_pending(client: CoreClient | None = None) -> int:
         db.close()
     delivered = 0
     for row in rows:
-        try:
-            res = cli.submit_decision(
-                claim_id=row["claim_id"],
-                policy_number=row["policy_number"],
-                decision_version=int(row["decision_version"]),
-                decision=row["decision"],
-                payable_amount=row["payable_amount"],
-                idempotency_key=row["idempotency_key"],
-                correlation_id=row["correlation_id"],
-            )
+        with claim_span(
+            "claim.soap.submit_decision",
+            row["claim_id"],
+            attributes={
+                "soap.operation": "SubmitClaimDecision",
+                "soap.correlation_id": row["correlation_id"],
+                "soap.mode": _soap_mode(),
+                "soap.attempt": int(row["attempts"] or 0) + 1,
+                "claim.decision": row["decision"],
+            },
+        ) as span:
+          try:
+            res = cli.submit_decision(claim_id=row["claim_id"], policy_number=row["policy_number"],
+                decision_version=int(row["decision_version"]), decision=row["decision"],
+                payable_amount=row["payable_amount"], idempotency_key=row["idempotency_key"],
+                correlation_id=row["correlation_id"])
+            span.set_attribute("soap.response.status", str(res.get("status") or "unknown"))
+            span.set_attribute("soap.response.duplicate", bool(res.get("duplicate")))
             code = "DUPLICATE_ACK" if res.get("duplicate") else "ACCEPTED"
             db = database.connect()
             try:
@@ -478,7 +503,8 @@ def deliver_pending(client: CoreClient | None = None) -> int:
             finally:
                 db.close()
             delivered += 1
-        except SoapFaultError as exc:
+          except SoapFaultError as exc:
+            set_span_error(span, exc.code)
             attempts = int(row["attempts"] or 0) + 1
             refused = exc.code in _NON_RETRYABLE_FAULTS
             terminal = refused or attempts >= 8
@@ -495,7 +521,8 @@ def deliver_pending(client: CoreClient | None = None) -> int:
                 db.close()
             if terminal:
                 database.append_audit(row["claim_id"], "system", "core_submission_failed", {"error_code": exc.code, "definitive_refusal": refused})
-        except Exception as exc:
+          except Exception as exc:
+            set_span_error(span, type(exc).__name__)
             attempts = int(row["attempts"] or 0) + 1
             terminal = attempts >= 8
             db = database.connect()
@@ -528,7 +555,17 @@ def refresh_core_status(client: CoreClient | None = None) -> int:
     updated = 0
     for row in rows:
         try:
-            st = cli.claim_status(row["claim_id"], correlation_id=row["correlation_id"])
+            with claim_span(
+                "claim.soap.get_claim_status",
+                row["claim_id"],
+                attributes={
+                    "soap.operation": "GetClaimStatus",
+                    "soap.correlation_id": row["correlation_id"],
+                    "soap.mode": _soap_mode(),
+                },
+            ) as span:
+                st = cli.claim_status(row["claim_id"], correlation_id=row["correlation_id"])
+                span.set_attribute("soap.response.status", str(st.get("core_status") or "unknown"))
             c_status = (st.get("core_status") or "").upper()
             c_pay = st.get("core_payable")
             expected = {"approve": "APPROVED", "reject": "REJECTED"}.get(row["decision"].casefold(), c_status)
@@ -554,7 +591,7 @@ def refresh_core_status(client: CoreClient | None = None) -> int:
             if discrepancy and not row["discrepancy"]:
                 database.append_audit(row["claim_id"], "system", "core_mismatch", {"discrepancy": discrepancy})
             updated += 1
-        except Exception:
+        except Exception as exc:
             continue
     return updated
 
