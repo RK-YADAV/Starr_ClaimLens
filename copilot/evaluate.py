@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from datetime import date
@@ -75,7 +76,7 @@ def _collect_duplicate_hashes(claim_id: str, hashes: list[str]) -> list[dict[str
         db.close()
 
 
-def apply_core_policy(facts: ClaimFacts, policy_number: str) -> dict[str, Any] | None:
+def apply_core_policy(facts: ClaimFacts, policy_number: str, claim_id: str | None = None) -> dict[str, Any] | None:
     """Merge cached core policy master data into facts without making network calls."""
     policy_number = str(policy_number).strip().upper()
     soap.lookup_policy_cached(policy_number)
@@ -98,8 +99,11 @@ def apply_core_policy(facts: ClaimFacts, policy_number: str) -> dict[str, Any] |
     if cp["lookup_status"] == "error":
         facts.reason_codes.append("CORE_POLICY_LOOKUP_PENDING")
         return cp
-    if str(cp.get("policy_status") or "").upper() != "ACTIVE":
-        facts.reason_codes.append("POLICY_STATUS_UNKNOWN" if not cp.get("policy_status") else "POLICY_INACTIVE_IN_CORE")
+    # The SOAP sandbox GetPolicy contract does not expose a status field. Treat
+    # an omitted status as unavailable metadata; only an explicit non-active
+    # value is a blocking signal.
+    if cp.get("policy_status") and str(cp["policy_status"]).strip().upper() != "ACTIVE":
+        facts.reason_codes.append("POLICY_INACTIVE_IN_CORE")
     if cp.get("start_date"):
         ctx["policy_start_date"] = cp["start_date"]
         sources["policy_start_date"] = "core"
@@ -120,7 +124,20 @@ def apply_core_policy(facts: ClaimFacts, policy_number: str) -> dict[str, Any] |
                     s = s.replace("rn", "m").replace("0", "o").replace("1", "l").replace("i", "l")
                     return re.sub(r"[^a-z]", "", s)
                 a, b = folded(card_val), folded(core_val)
-                equal = a == b or (field_name == "member_name" and _edit_distance(a, b) <= 1)
+                if field_name == "plan_name":
+                    aliases = {
+                        "smart": ("smart", "smarth health"),
+                        "family": ("family", "family floater"),
+                        "senior": ("senior", "senior care"),
+                    }
+                    def plan_key(value: str) -> str | None:
+                        for key, tokens in aliases.items():
+                            if any(folded(token) in value for token in tokens):
+                                return key
+                        return None
+                    equal = a == b or (plan_key(a) is not None and plan_key(a) == plan_key(b))
+                else:
+                    equal = a == b or _edit_distance(a, b) <= 1
             elif field_name == "sum_insured":
                 card_amount, core_amount = parse_money(str(card_val)), parse_money(str(core_val))
                 equal = card_amount is not None and core_amount is not None and card_amount == core_amount
@@ -168,7 +185,19 @@ def apply_core_policy(facts: ClaimFacts, policy_number: str) -> dict[str, Any] |
     if ctx.get("member_age") is not None:
         facts.reason_codes[:] = [r for r in facts.reason_codes if r != "POLICY_CONTEXT_UNAVAILABLE:copay_age"]
     if ctx.get("sum_insured"):
-        ctx["available_sum_insured"] = _available_sum_insured(policy_number, str(cp.get("start_date") or ""), ctx["sum_insured"])
+        admission = facts.fields.get("admission_date")
+        available = _available_sum_insured(
+            policy_number,
+            str(cp.get("start_date") or ""),
+            ctx["sum_insured"],
+            admission_date=str(admission.value) if admission and admission.value else None,
+            claim_id=claim_id,
+        )
+        if available is None:
+            facts.reason_codes.append("SUM_INSURED_BALANCE_UNVERIFIED")
+        else:
+            ctx["available_sum_insured"] = str(available)
+            facts.reason_codes[:] = [r for r in facts.reason_codes if r != "SUM_INSURED_BALANCE_UNVERIFIED"]
         facts.reason_codes[:] = [r for r in facts.reason_codes if r != "POLICY_CONTEXT_UNAVAILABLE:sum_insured"]
     if ctx.get("plan_name"):
         facts.reason_codes[:] = [r for r in facts.reason_codes if r != "POLICY_CONTEXT_UNAVAILABLE:plan_name"]
@@ -195,23 +224,62 @@ def _edit_distance(a: str, b: str) -> int:
     return previous[-1]
 
 
-def _available_sum_insured(policy_number: str, start_date: str, sum_insured: Any) -> Decimal:
-    total = parse_money(str(sum_insured)) or Decimal("0")
-    if not start_date:
-        return total
-    try: start = date.fromisoformat(start_date)
-    except ValueError: return total
-    now = date.today()
-    year = start.year + max(0, now.year - start.year)
-    try: year_start = start.replace(year=year)
-    except ValueError: year_start = start.replace(year=year, day=28)
-    if year_start > now: year_start = year_start.replace(year=year - 1)
-    db = database.connect()
+def _anniversary(start: date, year: int) -> date:
     try:
-        rows = db.execute("""SELECT s.payable_amount FROM soap_submissions s JOIN claims c ON c.claim_id=s.claim_id
-                            WHERE upper(trim(c.policy_number))=? AND s.status='accepted' AND lower(s.decision) IN ('approve','partial') AND s.created_at>=?""", (policy_number, year_start.isoformat())).fetchall()
-    finally: db.close()
-    used = sum((parse_money(r["payable_amount"]) or Decimal("0") for r in rows), Decimal("0"))
+        return start.replace(year=year)
+    except ValueError:
+        return start.replace(year=year, day=28)
+
+
+def _available_sum_insured(
+    policy_number: str,
+    start_date: str,
+    sum_insured: Any,
+    *,
+    admission_date: str | None = None,
+    claim_id: str | None = None,
+    db: Any | None = None,
+) -> Decimal | None:
+    total = parse_money(str(sum_insured)) or Decimal("0")
+    try:
+        start = date.fromisoformat(start_date)
+        admitted = date.fromisoformat(str(admission_date or ""))
+    except ValueError:
+        return None
+    year_start = _anniversary(start, admitted.year)
+    if year_start > admitted:
+        year_start = _anniversary(start, admitted.year - 1)
+    year_end = _anniversary(start, year_start.year + 1)
+    owns_db = db is None
+    db = db or database.connect()
+    try:
+        rows = db.execute(
+            """SELECT s.payable_amount, s.status, s.core_status, c.result_json, c.details_json
+               FROM soap_submissions s JOIN claims c ON c.claim_id=s.claim_id
+               WHERE upper(trim(c.policy_number))=? AND c.claim_id != ?
+                 AND s.status IN ('pending','accepted','failed')
+                 AND lower(s.decision) IN ('approve','partial')""",
+            (policy_number, claim_id or ""),
+        ).fetchall()
+    finally:
+        if owns_db:
+            db.close()
+    used = Decimal("0")
+    for row in rows:
+        if row["status"] == "accepted" and str(row["core_status"] or "").upper() == "REJECTED":
+            continue
+        result = json.loads(row["result_json"] or "{}")
+        details = json.loads(row["details_json"] or "{}")
+        fields = result.get("fields") or details.get("fields") or {}
+        other_admission = fields.get("admission_date")
+        if isinstance(other_admission, dict):
+            other_admission = other_admission.get("value")
+        try:
+            other_date = date.fromisoformat(str(other_admission))
+        except (TypeError, ValueError):
+            return None
+        if year_start <= other_date < year_end:
+            used += parse_money(row["payable_amount"]) or Decimal("0")
     return max(Decimal("0"), total - used)
 
 
@@ -299,7 +367,7 @@ def evaluate_extracted_claim(
     run_validators(details, [page for document in documents for page in (
         {"file_id": document.get("file_id"), "page_type": document.get("classification"), "page": n}
         for n, _ in document.get("pages", []))])
-    core_policy = apply_core_policy(facts, policy_number) if load_core_policy else None
+    core_policy = apply_core_policy(facts, policy_number, claim_id=claim_id) if load_core_policy else None
     if core_policy is not None:
         details["core_policy"] = core_policy
     elif load_core_policy:
@@ -345,23 +413,30 @@ def evaluate_extracted_claim(
 
     # Duplicate bills (within claim, across claims, exact sha256)
     dup_within = details.get("duplicate_bills_within_claim") or []
+    dup_conflicts = details.get("duplicate_bill_conflicts") or []
     dup_hashes = _collect_duplicate_hashes(claim_id, hashes) if record_fingerprints else []
     cross_fps = (
         _record_bill_fingerprints(claim_id, details.get("bills") or [])
         if record_fingerprints
         else []
     )
-    if dup_within:
+    if dup_within or dup_conflicts:
         flags.append({
             "check_id": "duplicate_bill",
             "severity": "review",
-            "summary": f"Repeated bill copy within this claim ({', '.join(dup_within)}).",
-            "compared_values": {"within_claim": dup_within},
+            "summary": (
+                f"Repeated identical bill copy within this claim ({', '.join(dup_within)}); counted once."
+                if dup_within and not dup_conflicts
+                else f"Bill copies with the same identifier differ within this claim ({', '.join(dup_conflicts)})."
+            ),
+            "compared_values": {"within_claim": dup_within, "conflicts": dup_conflicts},
             "affected_pages": file_ids,
             "status": "open",
         })
         if "DUPLICATE_BILL" not in facts.reason_codes:
             facts.reason_codes.append("DUPLICATE_BILL")
+        if dup_conflicts and "DUPLICATE_BILL_CONFLICT" not in facts.reason_codes:
+            facts.reason_codes.append("DUPLICATE_BILL_CONFLICT")
     if dup_hashes or cross_fps:
         flags.append({
             "check_id": "duplicate_bill",

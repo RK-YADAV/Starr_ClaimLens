@@ -86,3 +86,4 @@ non_network_copay:
   percent: '15'
   clause: M7.2
 copay_total_cap_percent: '30'
+wording_pdf: wording.pdf

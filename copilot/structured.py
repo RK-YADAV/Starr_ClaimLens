@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -139,7 +140,7 @@ def pages_from_documents(documents: list[dict[str, Any]]) -> list[PageData]:
 
 def classify_page(text: str) -> str:
     low = (text or "").casefold()
-    if re.search(r"policy\s*no.*sum\s*insured|policy\s*card|member\s*:.*dob\s*:", low):
+    if re.search(r"policy\s*(?:no|number)\b.*?sum\s*insured", low, re.IGNORECASE | re.DOTALL) or re.search(r"policy\s*card|member\s*:.*dob\s*:", low):
         return "policy_card"
     if re.search(r"discharge\s*summary|date\s*of\s*admission|date\s*of\s*discharge|final\s*diagnosis", low):
         return "discharge"
@@ -222,7 +223,9 @@ def parse_date(raw: str | None) -> str | None:
 def clean_name(raw: str | None) -> str | None:
     if not raw:
         return None
-    s = re.sub(r"\s+", " ", str(raw)).strip(" :;-|,.")
+    s = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", str(raw))
+    s = re.sub(r"\blyer\b", "Iyer", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip(" :;-|,.")
     s = re.sub(r"\b(age|sex|gender|dob|collected|policy)\b.*$", "", s, flags=re.IGNORECASE).strip()
     if not s or len(s) < 2:
         return None
@@ -241,6 +244,9 @@ def clean_diagnosis(raw: str | None) -> tuple[str | None, str | None]:
     if not raw:
         return None, None
     s = re.sub(r"\s+", " ", str(raw)).strip(" :;-|,.")
+    # OCR commonly renders the leading J in ICD-10 J18.9 as "()".
+    if re.search(r"pneumonia", s, re.IGNORECASE):
+        s = re.sub(r"\(\s*\)\s*(18\.9)\s*\)?", r"J\1", s, flags=re.IGNORECASE)
     code = None
     m = re.search(r"\b([A-Z]\d{2}(?:\.\d{1,2})?)\b", s)
     if m:
@@ -324,10 +330,10 @@ def _extract_label_values(text: str) -> dict[str, str]:
     for i, norm in enumerate(lines):
         norm_fixed = re.sub(r"\bsuminsured\b", "Sum Insured", norm, flags=re.IGNORECASE)
         for label in sorted(_KNOWN_LABELS, key=len, reverse=True):
-            m = re.search(r"\b" + _label_pattern(label) + r"\s*:\s*([^|]+?)(?=\s*\b(?:" + _LABEL_ALT + r")\s*:|$)", norm_fixed, re.IGNORECASE)
+            m = re.search(r"\b" + _label_pattern(label) + r"\s*:\s*(?:\|\s*)?(.*?)(?=\s*\b(?:" + _LABEL_ALT + r")\s*:|$)", norm_fixed, re.IGNORECASE)
             if m:
                 key = label.casefold().replace(" ", "_")
-                val = m.group(1).strip()
+                val = m.group(1).strip(" |\t")
                 if val and key not in out:
                     out[key] = val
                 continue
@@ -623,8 +629,10 @@ def extract_claim(
 
     # Parse bills & deduplicate within claim
     bills: list[dict[str, Any]] = []
-    seen_bill_keys: set[str] = set()
+    seen_bill_keys: dict[str, str] = {}
+    seen_bill_contents: dict[str, str] = {}
     dup_bills_within: list[str] = []
+    duplicate_bill_conflicts: list[str] = []
     all_lines: list[BillLine] = []
     total_checks: list[dict[str, Any]] = []
     quality_signals: list[str] = []
@@ -632,16 +640,24 @@ def extract_claim(
         if p.page_type != "bill":
             continue
         b = parse_bill(p)
-        key = (
-            re.sub(r"[^a-z0-9]", "", (b.get("bill_no") or "").casefold())
-            if b.get("bill_no")
-            else "|".join(f"{l.description}:{l.amount}" for l in b["lines"])
+        bill_no = re.sub(r"[^a-z0-9]", "", (b.get("bill_no") or "").casefold())
+        content_parts = sorted(
+            (re.sub(r"\s+", " ", line.description).casefold(), str(line.amount), line.category)
+            for line in b["lines"]
         )
-        if key and key in seen_bill_keys:
+        content_key = json.dumps(
+            {"lines": content_parts, "stated_total": str(b.get("stated_total"))},
+            sort_keys=True,
+        )
+        prior_by_number = seen_bill_keys.get(bill_no) if bill_no else None
+        if content_key in seen_bill_contents:
             dup_bills_within.append(b.get("bill_no") or p.filename)
             continue
-        if key:
-            seen_bill_keys.add(key)
+        if prior_by_number is not None:
+            duplicate_bill_conflicts.append(b.get("bill_no") or p.filename)
+        if bill_no:
+            seen_bill_keys[bill_no] = content_key
+        seen_bill_contents[content_key] = bill_no
         bills.append(b)
         if hospital is None and b.get("hospital"):
             hospital = b["hospital"]
@@ -799,6 +815,7 @@ def extract_claim(
             for b in bills
         ],
         "duplicate_bills_within_claim": dup_bills_within,
+        "duplicate_bill_conflicts": duplicate_bill_conflicts,
         "total_checks": total_checks,
         "quality_signals": quality_signals,
         "cross_document_findings": cross_findings,

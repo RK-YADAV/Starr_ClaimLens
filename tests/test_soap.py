@@ -26,7 +26,11 @@ def test_core_client_uses_sandbox_operation_contract():
     client = soap.CoreClient(endpoint="https://sandbox.example/core", username="sandbox", password="test", http_client=http)
     policy = client.get_policy("P1")
     assert policy["plan_name"] == "Starr Smart Health"
+    assert policy["member_name"] == "Test Member"
     assert policy["member_age"] == "66"
+    assert policy["member_gender"] == "F"
+    assert policy["member_dob"] == "1960-01-02"
+    assert policy["sum_insured"] == "500000"
     assert policy["start_date"] == "2020-01-01"
     assert len(requests) == 2
     request_body = requests[-1].content.decode()
@@ -36,6 +40,12 @@ def test_core_client_uses_sandbox_operation_contract():
     assert requests[-1].url.path == "/core"
     assert requests[-1].headers["SOAPAction"].strip('"').endswith("/GetPolicy")
     http.close()
+
+
+def test_service_policy_dates_normalize_without_inventing_values():
+    assert soap._service_date("14/10/2020") == "2020-10-14"
+    assert soap._service_date("2020-10-14T00:00:00Z") == "2020-10-14"
+    assert soap._service_date("not a date") is None
 
 
 @pytest.fixture
@@ -74,6 +84,29 @@ def test_submit_rejects_non_mock_mode(soap_db, monkeypatch):
     monkeypatch.setenv("SOAP_MODE", "external")
     with pytest.raises(RuntimeError, match="SOAP_MODE_UNSUPPORTED"):
         soap.submit("CLM-SOAP-2", "approve", "50.00")
+
+
+def test_retry_exhausted_delivery_reuses_same_key(soap_db, monkeypatch):
+    monkeypatch.setenv("SOAP_MODE", "http")
+    db = database.connect()
+    try:
+        now = database.utcnow()
+        db.execute(
+            "INSERT INTO soap_submissions(idempotency_key,claim_id,decision_version,decision,payable_amount,status,simulated,correlation_id,response_code,attempts,created_at,updated_at) VALUES ('same-key','C1',1,'approve','100.00','failed',0,'corr','RETRY_EXHAUSTED',8,?,?)",
+            (now, now),
+        )
+        db.commit()
+    finally:
+        db.close()
+    retry = soap.submit("C1", "approve", "100.00")
+    assert retry["status"] == "pending"
+    assert retry["requeued"] is True
+    assert retry["idempotency_key"] == "same-key"
+    db = database.connect()
+    try:
+        assert db.execute("SELECT COUNT(*) FROM soap_submissions WHERE claim_id='C1'").fetchone()[0] == 1
+    finally:
+        db.close()
 
 
 def test_reconcile_missing_and_matching_submission(soap_db):

@@ -69,6 +69,7 @@ class PlanDefinition:
     network_copay_clause: ClauseRef | None = None
     copay_total_cap_percent: Decimal = Decimal("100")
     sum_insured_clause: ClauseRef | None = None
+    wording_pdf: str | None = None
     unresolved_rules: tuple[str, ...] = ()
     citations: tuple[ClauseRef, ...] = field(default_factory=tuple)
 
@@ -114,7 +115,12 @@ def load_plan(
         clauses = list(c_data.get("clauses") or [])
         doc_name = str(c_data.get("document") or doc_name)
     unresolved: list[str] = []
-    source_pdf = (root or POLICIES_ROOT) / f"{plan}_policy_wording.pdf"
+    unsupported = _unsupported_policy_fields(data)
+    unresolved.extend(f"UNSUPPORTED_RULE_FIELD:{path}" for path in unsupported)
+    wording_name = data.get("wording_pdf")
+    source_pdf = base / str(wording_name) if wording_name else (root or POLICIES_ROOT) / f"{plan}_policy_wording.pdf"
+    if wording_name and not source_pdf.is_file():
+        unresolved.append("POLICY_WORDING_PDF_MISSING")
     indexed_hash = c_data.get("source_sha256") if clauses_path.is_file() else None
     if indexed_hash and source_pdf.is_file() and indexed_hash != hashlib.sha256(source_pdf.read_bytes()).hexdigest():
         unresolved.append("CLAUSE_INDEX_STALE")
@@ -190,9 +196,51 @@ def load_plan(
         network_copay_clause=network_cp_ref,
         copay_total_cap_percent=Decimal(str(data.get("copay_total_cap_percent", "100"))),
         sum_insured_clause=si_ref,
+        wording_pdf=source_pdf.name if source_pdf.is_file() else None,
         unresolved_rules=tuple(dict.fromkeys(unresolved)),
         citations=all_refs,
     )
+
+
+_SUPPORTED_POLICY_FIELDS: dict[str, Any] = {
+    "schema_version": None,
+    "plan": None,
+    "version": None,
+    "plan_names": None,
+    "coverage_clause": None,
+    "sum_insured_clause": None,
+    "accident_keywords": None,
+    "effective_from": None,
+    "effective_to": None,
+    "wording_pdf": None,
+    "copay_total_cap_percent": None,
+    "day_care_procedures": None,
+    "room_rent": {"normal_limit_per_day": None, "icu_limit_per_day": None, "normal_limit_percent_si": None, "icu_limit_percent_si": None, "linked_charge_groups": None, "room_clause": None, "proportion_clause": None},
+    "claim_sub_limits": {"cataract": {"amount_per_eye": None, "double_for_bilateral": None, "clause": None}},
+    "copay": {"percent": None, "min_age": None, "clause": None},
+    "waiting_periods": {"initial_30_days": {"days": None, "applies_to_all_illness": None, "excludes_accidents": None, "clause": None}, "specific_24_months": {"months": None, "diagnoses": None, "clause": None}},
+    "non_payable_items": {"keywords": None, "clause": None},
+    "day_care": {"enabled": None, "clause": None},
+    "non_network_copay": {"percent": None, "clause": None},
+}
+
+
+def _unsupported_policy_fields(data: Any, schema: dict[str, Any] | None = None, prefix: str = "") -> list[str]:
+    if not isinstance(data, dict):
+        return [prefix or "<root>"]
+    allowed = schema if schema is not None else _SUPPORTED_POLICY_FIELDS
+    unsupported: list[str] = []
+    for key, value in data.items():
+        name = str(key)
+        path = f"{prefix}.{name}" if prefix else name
+        if name not in allowed:
+            unsupported.append(path)
+        elif isinstance(allowed[name], dict):
+            if isinstance(value, dict):
+                unsupported.extend(_unsupported_policy_fields(value, allowed[name], path))
+            elif value is not None:
+                unsupported.append(path)
+    return unsupported
 
 
 def _registry_entries(root: Path | None = None) -> list[dict[str, Any]]:
@@ -294,7 +342,11 @@ def _is_non_payable(desc: str, category: str, plan: PlanDefinition) -> bool:
 
 
 def _contains_phrase(text: str, phrase: str) -> bool:
-    return bool(re.search(r"\b" + re.escape(phrase).replace(r"\ ", r"\s+") + r"\b", text, re.I))
+    words = re.escape(phrase).split(r"\ ")
+    if not words:
+        return False
+    words[-1] += r"(?:es|s)?" if phrase.casefold().endswith(("s", "x", "z", "ch", "sh")) else r"s?"
+    return bool(re.search(r"\b" + r"\s+".join(words) + r"\b", text, re.I))
 
 
 def adjudicate_plan(facts: ClaimFacts, plan: PlanDefinition) -> Decision:
@@ -304,6 +356,8 @@ def adjudicate_plan(facts: ClaimFacts, plan: PlanDefinition) -> Decision:
 
     dx_field = facts.fields.get("diagnosis")
     dx_text = str(dx_field.value).casefold() if dx_field and dx_field.value else ""
+    if not dx_text:
+        reasons.append("DIAGNOSIS_MISSING")
     proc_text = str(ctx.get("procedure") or "").casefold()
     adm_field = facts.fields.get("admission_date")
     adm_val = adm_field.value if adm_field else None
@@ -580,12 +634,11 @@ def adjudicate_plan(facts: ClaimFacts, plan: PlanDefinition) -> Decision:
         reasons.append("INSUFFICIENT_BILL_EVIDENCE")
 
     blocking_reasons = [r for r in reasons if r not in {
-        "SUM_INSURED_BALANCE_UNVERIFIED",
         "LATE_SUBMISSION_REVIEW",
         "CLAIM_TYPE_INPATIENT",
         "CLAIM_TYPE_DAYCARE",
         "NETWORK_COPAY_TOTAL_CAP_APPLIED",
-    }]
+    } and not r.startswith("MISSING_DOCUMENT:") and r != "DUPLICATE_BILL"]
     if blocking_reasons:
         decision = "query"
     elif payable is None:

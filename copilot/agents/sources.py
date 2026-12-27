@@ -106,6 +106,9 @@ _REASON_LABELS: dict[str, str] = {
     "CLAIM_TYPE_DAYCARE": "Claim type: day-care",
     "NETWORK_COPAY_TOTAL_CAP_APPLIED": "Combined co-pay was capped at the policy maximum",
     "POLICY_VERSION_UNRESOLVED:admission_date": "Policy version can't be selected because the admission date is unavailable",
+    "DIAGNOSIS_MISSING": "Diagnosis is missing; waiting periods and sub-limits cannot be evaluated",
+    "SUM_INSURED_BALANCE_UNVERIFIED": "Remaining sum insured cannot be verified for the admission policy year",
+    "DUPLICATE_BILL_CONFLICT": "Bill copies with the same identifier differ; officer review is required",
 }
 
 

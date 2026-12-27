@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-27 — Safety, policy versions, and SOAP integration
+
+- Improved OCR label handling, policy-card classification, common name/diagnosis repair, and exact duplicate-bill handling; missing support documents remain visible without automatically forcing query, while missing diagnosis still does.
+- Added admission-date policy selection, per-version wording files and hash locks, a version check/create CLI, and a guide for releasing future policy changes. Unknown rule fields now route to query.
+- Added settlement-state guards, same-key retry behavior, approval-time balance checks, and transactional protection against multiple concurrent approvals. Core policy refresh preserves officer network status and corrected fields.
+- Connected the eval helper to the configured SOAP HTTP mode and normalized SOAP policy dates. The sandbox returned all 58 indexed policies with start dates; no claim decisions were sent.
+- Why: improve document and decision quality, apply future rule changes without changing queued claims, and make core settlement retries safe.
+- Shipped 2026-12-27. Golden decision accuracy moved from 2/20 (10%) to 14/20 (70%); payable coverage moved from 11/20 to 20/20 and all final payables were within 2%. Six `approve`/`partial` gold-label differences remain because the existing thresholds were intentionally unchanged. The M7 regression evaluation remains 5/5.
+
 ## 2026-12-27 — M7 dated policy rules
 
 - Added admission-date policy version selection: existing claims admitted through 2026-12-31 remain on v1; v2 starts 2027-01-01. Missing dates route to policy-version review instead of guessing.

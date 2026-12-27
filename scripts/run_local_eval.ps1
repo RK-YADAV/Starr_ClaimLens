@@ -4,7 +4,9 @@ param(
     [ValidateRange(1, 65535)]
     [int]$FilesPort = 8765,
     [string]$RunId = "",
-    [string]$PythonPath = "python"
+    [string]$PythonPath = "python",
+    [ValidateSet("mock", "http")]
+    [string]$SoapMode = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,6 +19,19 @@ if ([string]::IsNullOrWhiteSpace($RunId)) {
 }
 if ($RunId -notmatch '^[A-Za-z0-9_-]{1,30}$') {
     throw "RunId must contain 1-30 letters, digits, underscores, or hyphens."
+}
+if ([string]::IsNullOrWhiteSpace($SoapMode)) {
+    $SoapMode = $env:SOAP_MODE
+    if ([string]::IsNullOrWhiteSpace($SoapMode)) {
+        $dotenvPath = Join-Path $repoRoot ".env"
+        if (Test-Path -LiteralPath $dotenvPath) {
+            $modeLine = Get-Content -LiteralPath $dotenvPath | Where-Object { $_ -match '^\s*SOAP_MODE\s*=' } | Select-Object -Last 1
+            if ($modeLine -match '^\s*SOAP_MODE\s*=\s*["'']?(mock|http)["'']?\s*$') {
+                $SoapMode = $Matches[1].ToLowerInvariant()
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($SoapMode)) { $SoapMode = "mock" }
 }
 
 $goldFile = Join-Path $repoRoot "gold_set_20.json"
@@ -120,7 +135,7 @@ try {
         $env:EVAL_HOOK_ENABLED = "true"
         $env:EVAL_FILE_BASE_URL = $filesBaseUrl
         $env:EVAL_FILE_ALLOWED_HOSTS = "127.0.0.1,localhost"
-        $env:SOAP_MODE = "mock"
+        $env:SOAP_MODE = $SoapMode
         $env:LLM_MODE = "disabled"
 
         $apiServer = Start-Process -FilePath $PythonPath `

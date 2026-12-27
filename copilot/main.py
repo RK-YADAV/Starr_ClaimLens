@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from copilot import database, soap
-from copilot.evaluate import evaluate_claim
+from copilot.evaluate import _available_sum_insured, evaluate_claim
 from copilot import auth
 from copilot.agents.chatbot import ClaimChatbotAgent
 from copilot.agents.context import build_claim_context
@@ -372,6 +372,10 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
     claim = database.claim_record(claim_id)
     if not claim:
         raise HTTPException(404, "claim_not_found")
+    if claim.get("status") not in {"ready", "awaiting_resubmission"}:
+        raise HTTPException(409, "claim_not_reviewable")
+    if soap.claim_payment_state(claim_id)["may_have_been_sent"]:
+        raise HTTPException(409, "payment_may_have_been_sent")
     db = database.connect()
     try:
         file_rows = [
@@ -429,6 +433,12 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
     now = database.utcnow()
     db = database.connect()
     try:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT status FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
+        if not current or current["status"] not in {"ready", "awaiting_resubmission"}:
+            raise HTTPException(409, "claim_not_reviewable")
+        if soap.claim_payment_state(claim_id, db=db)["may_have_been_sent"]:
+            raise HTTPException(409, "payment_may_have_been_sent")
         db.execute(
             """UPDATE claims SET status = 'ready', result_json = ?, details_json = ?,
                error_code = NULL, updated_at = ?, recommendation_at = ?
@@ -574,9 +584,17 @@ def workbench_set_network_status(
         raise HTTPException(404, "claim_not_found")
     if claim.get("status") not in {"ready", "awaiting_resubmission"}:
         raise HTTPException(409, "network_status_requires_reviewable_claim")
+    if soap.claim_payment_state(claim_id)["may_have_been_sent"]:
+        raise HTTPException(409, "payment_may_have_been_sent")
     prior_status = claim.get("network_status")
     db = database.connect()
     try:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT status FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+        if not current or current["status"] not in {"ready", "awaiting_resubmission"}:
+            raise HTTPException(409, "network_status_requires_reviewable_claim")
+        if soap.claim_payment_state(claim_id, db=db)["may_have_been_sent"]:
+            raise HTTPException(409, "payment_may_have_been_sent")
         details = json.loads(claim["details_json"]) if claim.get("details_json") else {}
         policy_context = details.setdefault("policy_context", {})
         policy_context["network_status"] = body.network
@@ -616,8 +634,11 @@ async def workbench_add_claim_files(
     user: dict[str, str] = Depends(auth.require_roles("officer", "senior_officer", "admin")),
 ) -> dict[str, Any]:
     auth.require_csrf(request, user, x_csrf_token)
-    if not database.claim_record(claim_id):
+    claim = database.claim_record(claim_id)
+    if not claim:
         raise HTTPException(404, "claim_not_found")
+    if claim.get("status") not in {"ready", "awaiting_resubmission"} or soap.claim_payment_state(claim_id)["may_have_been_sent"]:
+        raise HTTPException(409, "payment_or_decision_locks_files")
     max_bytes = int(os.getenv("MAX_FILE_BYTES", "25000000"))
     root = Path(os.getenv("DATA_DIR", "data")).resolve() / "objects" / claim_id
     root.mkdir(parents=True, exist_ok=True)
@@ -625,6 +646,10 @@ async def workbench_add_claim_files(
     added = 0
     db = database.connect()
     try:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT status FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+        if not current or current["status"] not in {"ready", "awaiting_resubmission"} or soap.claim_payment_state(claim_id, db=db)["may_have_been_sent"]:
+            raise HTTPException(409, "payment_or_decision_locks_files")
         for upload in files:
             raw_name = Path(upload.filename or "document.bin").name
             safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)[:100] or "document.bin"
@@ -682,10 +707,17 @@ def workbench_update_claim_policy(
     clean_policy = policy_number.strip()[:120]
     if not clean_policy:
         raise HTTPException(422, "policy_number_required")
-    if not database.claim_record(claim_id):
+    claim = database.claim_record(claim_id)
+    if not claim:
         raise HTTPException(404, "claim_not_found")
+    if claim.get("status") not in {"ready", "awaiting_resubmission"} or soap.claim_payment_state(claim_id)["may_have_been_sent"]:
+        raise HTTPException(409, "payment_or_decision_locks_policy")
     db = database.connect()
     try:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT status FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+        if not current or current["status"] not in {"ready", "awaiting_resubmission"} or soap.claim_payment_state(claim_id, db=db)["may_have_been_sent"]:
+            raise HTTPException(409, "payment_or_decision_locks_policy")
         db.execute(
             "UPDATE claims SET policy_number = ?, updated_at = ? WHERE claim_id = ?",
             (clean_policy, database.utcnow(), claim_id),
@@ -715,7 +747,10 @@ async def workbench_upload_policy(
     policies_dir = Path(__file__).resolve().parent.parent / "policies"
     policies_dir.mkdir(parents=True, exist_ok=True)
     target = policies_dir / safe_name
-    target.write_bytes(data)
+    if target.exists() and hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(data).digest():
+        raise HTTPException(409, "policy_filename_already_contains_different_content")
+    if not target.exists():
+        target.write_bytes(data)
     return JSONResponse(status_code=201, content={"id": target.stem, "filename": target.name})
 
 
@@ -1145,22 +1180,113 @@ def workbench_action(
             updated_result["payable_amount"] = Decimal("0.00")
         elif action.payable_amount is not None:
             updated_result["payable_amount"] = Decimal(payload["new_payable_amount"])
-    database.append_audit(claim_id, user["username"], action.action, payload)
+
+    if action.action in {"accept_field", "correct_field"}:
+        db = database.connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT status FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+            if not current or soap.claim_payment_state(claim_id, db=db)["may_have_been_sent"]:
+                raise HTTPException(409, "payment_may_have_been_sent")
+            if updated_result is not None:
+                db.execute("UPDATE claims SET result_json=? WHERE claim_id=?", (json.dumps(updated_result, ensure_ascii=False, default=str), claim_id))
+            db.execute("UPDATE claims SET details_json=?, status='ready', updated_at=? WHERE claim_id=?", (json.dumps(updated_details, ensure_ascii=False), database.utcnow(), claim_id))
+            db.execute("INSERT INTO audit_events(claim_id,actor,action,payload_json,created_at) VALUES (?,?,?,?,?)", (claim_id, user["username"], action.action, json.dumps(payload, default=str), database.utcnow()))
+            db.commit()
+        finally:
+            db.close()
+        return {"claim_id": claim_id, "action": action.action, "submission": None}
+
+    submits_payment = action.action == "approve" or (action.action == "override" and decision in {"approve", "partial"})
+    if submits_payment:
+        assert updated_result is not None
+        payable = updated_result.get("payable_amount")
+        if payable is None:
+            raise HTTPException(422, "defensible_payable_amount_required")
+        payable = Decimal(str(payable)).quantize(Decimal("0.01"))
+        amount_text = format(payable, "f")
+        db = database.connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT * FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
+            if not current:
+                raise HTTPException(404, "claim_not_found")
+            payment_state = soap.claim_payment_state(claim_id, db=db)
+            risky_rows = [
+                row for row in payment_state["submissions"]
+                if row.get("status") in {"pending", "failed"}
+                or (row.get("status") == "accepted" and str(row.get("core_status") or "").upper() != "REJECTED")
+            ]
+            if risky_rows and any(
+                str(row.get("decision", "")).casefold() != decision.casefold()
+                or Decimal(str(row.get("payable_amount") or "0")).quantize(Decimal("0.01")) != payable
+                for row in risky_rows
+            ):
+                raise HTTPException(409, "a_different_payment_may_already_have_been_sent")
+
+            current_details = json.loads(current["details_json"] or "{}")
+            context = current_details.get("policy_context") or {}
+            admission = (updated_result.get("fields") or {}).get("admission_date")
+            if isinstance(admission, dict):
+                admission = admission.get("value")
+            core = db.execute(
+                "SELECT lookup_status, start_date, sum_insured FROM core_policies WHERE upper(trim(policy_number)) = upper(trim(?))",
+                (current["policy_number"],),
+            ).fetchone()
+            if not core or core["lookup_status"] != "found" or not core["start_date"] or not core["sum_insured"]:
+                raise HTTPException(409, "remaining_sum_insured_unverified")
+            available = _available_sum_insured(
+                current["policy_number"], core["start_date"], core["sum_insured"],
+                admission_date=str(admission or ""), claim_id=claim_id, db=db,
+            )
+            if available is None:
+                raise HTTPException(409, "remaining_sum_insured_unverified")
+            if payable > available:
+                raise HTTPException(409, "payable_exceeds_remaining_sum_insured")
+
+            submission = soap.submit(claim_id, decision, amount_text, db=db)
+            db.execute(
+                "UPDATE claims SET result_json=?, status='decided', updated_at=? WHERE claim_id=?",
+                (json.dumps(updated_result, ensure_ascii=False, default=str), database.utcnow(), claim_id),
+            )
+            now = database.utcnow()
+            db.execute(
+                "INSERT INTO audit_events(claim_id,actor,action,payload_json,created_at) VALUES (?,?,?,?,?)",
+                (claim_id, user["username"], action.action, json.dumps(payload, default=str), now),
+            )
+            db.execute(
+                "INSERT INTO audit_events(claim_id,actor,action,payload_json,created_at) VALUES (?,?,?,?,?)",
+                (claim_id, user["username"], "core_submission", json.dumps({
+                    "simulated": submission.get("simulated"),
+                    "status": submission.get("status"),
+                    "correlation_id": submission.get("correlation_id"),
+                    "idempotency_key": submission.get("idempotency_key"),
+                    "reused": submission.get("reused", False),
+                }), now),
+            )
+            db.commit()
+        finally:
+            db.close()
+        return {"claim_id": claim_id, "action": action.action, "submission": submission}
 
     submission = None
-    if action.action == "approve":
-        assert updated_result is not None
-        payable = updated_result["payable_amount"]
-        submission = soap.submit(claim_id, "approve", str(payable))
+    payment_state = soap.claim_payment_state(claim_id)
+    if payment_state["may_have_been_sent"] and action.action in {"accept_field", "correct_field"}:
+        raise HTTPException(409, "payment_may_have_been_sent")
+    payment_not_recalled = (
+        payment_state["may_have_been_sent"]
+        and user["role"] in {"senior_officer", "admin"}
+        and (action.action == "reject" or (action.action == "override" and decision == "reject"))
+    )
+    if payment_not_recalled:
+        payload["payment_not_recalled"] = True
+    database.append_audit(claim_id, user["username"], action.action, payload)
+    if payment_not_recalled:
         database.append_audit(
             claim_id,
             user["username"],
-            "core_submission",
-            {
-                "simulated": submission["simulated"],
-                "status": submission["status"],
-                "correlation_id": submission["correlation_id"],
-            },
+            "payment_not_recalled_after_core_submission",
+            {"decision": "reject", "money_recalled": False},
         )
     db = database.connect()
     try:

@@ -1,0 +1,23 @@
+{
+  "files": {
+    "family/v1/clauses.json": "52e5fd01103fe60a19e89eba983e00eb9478ff6e7d3ca65ba22a440952e9a577",
+    "family/v1/rules.yaml": "2cb44bcf72c8f97cb8a7767bd5e8b2a8571d9a4ff635aabc642f4652fb222a51",
+    "family/v1/wording.pdf": "1baf9d448160f68441b734b81f5ee22277abe59d14b857eec0269106755f7c75",
+    "family/v2/clauses.json": "2299317689841a7a509168caf86938157a5de0db0121ce8482e71aad2421e4d0",
+    "family/v2/rules.yaml": "b9f35ad107b1ffd3e9819d1248a4ce60fd78dc1f9cf3ea765355a0669c8c3b87",
+    "family/v2/wording.pdf": "1baf9d448160f68441b734b81f5ee22277abe59d14b857eec0269106755f7c75",
+    "senior/v1/clauses.json": "0b959f0fe705707f08cda5add4cc72cdf0589f3f8f6369121d20b1ee06bdb606",
+    "senior/v1/rules.yaml": "a4ad6ceb9c41a4e402fcf6c6b82c925a8636ff7543809639ca78ed4313d7bff9",
+    "senior/v1/wording.pdf": "e4a4ec066bc165906cb6a313d0861e6636d47dce48e3e6e0d38975649a6832f6",
+    "senior/v2/clauses.json": "3545fda9e15c8b15fd81a7308a3aae003a5474d71724ff16e59fd3edcf872994",
+    "senior/v2/rules.yaml": "6de2f67a6a9ee0a544395daf663a4fe140d94ffac467513c4fc0c58356343194",
+    "senior/v2/wording.pdf": "e4a4ec066bc165906cb6a313d0861e6636d47dce48e3e6e0d38975649a6832f6",
+    "smart/v1/clauses.json": "e2df52a00f668d27c06a0df5e6eb51dbb4d4dc87f7959bee3dc7c2a4302407d4",
+    "smart/v1/rules.yaml": "050ecb8693e2324357935aa9dbf47d234e43aa083a9e0c00c5262d29597aec0e",
+    "smart/v1/wording.pdf": "18bb2133f007adb06f827a7abf31a8015c75c109ad0ed9d014392ecb0f86c3b9",
+    "smart/v2/clauses.json": "0d6b89ed3692f6c3bb797920b625c0a813cc8a35aca5890203a8ecb189dd8926",
+    "smart/v2/rules.yaml": "d8cfce476ce614869aaa7d243a2380516f5abe7850042fbf20800f232a2c7288",
+    "smart/v2/wording.pdf": "18bb2133f007adb06f827a7abf31a8015c75c109ad0ed9d014392ecb0f86c3b9"
+  },
+  "schema_version": 1
+}

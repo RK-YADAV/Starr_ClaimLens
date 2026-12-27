@@ -97,6 +97,9 @@ def adjudicate(facts: ClaimFacts, policy: PolicyRules) -> Decision:
     """Apply configured terms only; all monetary arithmetic is Decimal-only."""
     steps: list[CalculationStep] = []
     reasons = list(dict.fromkeys(facts.reason_codes + facts.evidence_conflicts))
+    diagnosis_field = facts.fields.get("diagnosis")
+    if diagnosis_field is None or not diagnosis_field.value:
+        reasons.append("DIAGNOSIS_MISSING")
     if policy.unresolved_rules:
         reasons.extend(f"POLICY_RULE_UNRESOLVED:{r}" for r in policy.unresolved_rules)
     if policy.coverage_clause is None:
@@ -255,7 +258,11 @@ def adjudicate(facts: ClaimFacts, policy: PolicyRules) -> Decision:
     else:
         payable = total.quantize(CENT, rounding=ROUND_HALF_UP)
 
-    if reasons:
+    blocking_reasons = [
+        reason for reason in reasons
+        if not reason.startswith("MISSING_DOCUMENT:") and reason != "DUPLICATE_BILL"
+    ]
+    if blocking_reasons:
         decision = "query"
     elif payable is None:
         decision = "query"

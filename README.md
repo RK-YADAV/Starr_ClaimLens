@@ -95,6 +95,23 @@ The 20-claim golden eval was rerun with LLM calls disabled and local OCR. Histor
 
 The evaluation-only converter `eval.gold_pack.load_root_gold_pack()` reads the actual root `gold_set_20.json` (a top-level list) and `claims_index.json` (a top-level list of claim records). It joins by `claim_id`, resolves files under `claims/<claim_id>/`, preserves every provided payable as `Decimal` including numeric payables on query claims CLM008 and CLM016, and does not invent gold fraud flags (the source gold file has no `fraud_flags` field). Application runtime under `copilot/` never imports or reads this evaluation data.
 
+### Safety and SOAP evaluation (2026-12-27)
+
+The initial complete baseline (`report-baseline-localprofile-f1e12b3.json`) processed 20/20 claims with 0 failures and 0 request errors. Decision accuracy was 2/20 (10%). Payables were scored for 11/20; 7/11 were within 2% and 4/11 matched exactly. After extraction, rules, policy-version, settlement, and SOAP changes, the final deterministic run (`report-final2soapf1e12b3.json`, `SOAP_MODE=http`, LLM disabled) processed 20/20 with 0 failures and 0 request errors. Decision accuracy was 14/20 (70%); payables were scored for 20/20, all within 2%, and 14/20 matched exactly. The six remaining decision differences are the existing gold `approve` versus engine `partial` cases below. The configured approve/partial thresholds were left unchanged; excluding those six small-deduction cases, the other 14 decisions match (14/14).
+
+| Claim | Gold decision | Engine decision | Gold payable / billed | Engine reason codes |
+| --- | --- | --- | ---: | --- |
+| CLM001 | approve | partial | ₹51,300 / ₹51,950 | `CLAIM_TYPE_INPATIENT` |
+| CLM004 | approve | partial | ₹35,700 / ₹35,950 | `MISSING_DOCUMENT:investigation_report`, `CLAIM_TYPE_INPATIENT`, `LATE_SUBMISSION_REVIEW` |
+| CLM006 | approve | partial | ₹84,400 / ₹85,600 | `MISSING_DOCUMENT:investigation_report`, `CLAIM_TYPE_INPATIENT`, `LATE_SUBMISSION_REVIEW` |
+| CLM007 | approve | partial | ₹83,900 / ₹84,900 | `DUPLICATE_BILL`, `MISSING_DOCUMENT:investigation_report`, `CLAIM_TYPE_INPATIENT`, `LATE_SUBMISSION_REVIEW` |
+| CLM011 | approve | partial | ₹114,500 / ₹114,750 | `CLAIM_TYPE_INPATIENT`, `LATE_SUBMISSION_REVIEW` |
+| CLM017 | approve | partial | ₹131,400 / ₹133,450 | `MISSING_DOCUMENT:investigation_report`, `CLAIM_TYPE_INPATIENT`, `LATE_SUBMISSION_REVIEW` |
+
+These are also the gold `approve` claims whose payable is below the billed total. The reasons identify the applied claim type and, where present, documentation or late-submission review context. No threshold change was made to force a gold-label match.
+
+The configured SOAP sandbox was verified read-only: all 58 distinct policy numbers in `claims_index.json` returned `found` and a normalized start date (0 without a start date). The 20-claim final run used real `GetPolicy` reads and made no `SubmitClaimDecision` calls. Its reported SOAP policy status can be absent because the sandbox `GetPolicy` contract does not return a status field; only explicit inactive status is treated as inactive. No official M7 policy wording PDF was supplied, so the version directories retain version-local copies of the supplied wording and cite the M7 change request separately. M7’s independent regression evaluation remains 5/5, including the 2027-01-01 cutoff.
+
 ## Run the offline eval harness
 
 The harness submits only `POST /api/eval/claims` and polls the exact returned `status_url`; it never opens documents or reads application tables. It sends `files` as local URLs rooted at the `claims` directory, matching the file-server path layout above. Generated API claim IDs use a run-ID prefix so repeated evaluations do not collide with previous local submissions. Native mode requires the API and local pack file server above to be running with the same base URLs. From the repository root:

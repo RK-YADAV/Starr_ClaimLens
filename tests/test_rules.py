@@ -8,7 +8,8 @@ from copilot.rules import ClauseRef, PolicyRules, WaitingPeriod, adjudicate
 def make_facts() -> ClaimFacts:
     return ClaimFacts(
         fields={
-            "total_billed": FieldValue(Decimal("1000.00"), "extracted", 0.99, Evidence("f1", 1))
+            "total_billed": FieldValue(Decimal("1000.00"), "extracted", 0.99, Evidence("f1", 1)),
+            "diagnosis": FieldValue("Dengue fever", "extracted", 0.99, Evidence("f1", 1)),
         },
         lines=[
             BillLine("Room", Decimal("200.00"), "room", Evidence("f1", 1)),
@@ -47,7 +48,10 @@ class RuleEngineTests(unittest.TestCase):
 
     def test_exclusion_and_category_sub_limit_apply_in_order(self):
         facts = ClaimFacts(
-            fields={"total_billed": FieldValue(Decimal("500"), "extracted", .95, None)},
+            fields={
+                "total_billed": FieldValue(Decimal("500"), "extracted", .95, None),
+                "diagnosis": FieldValue("Infection", "extracted", .95, None),
+            },
             lines=[
                 BillLine("Implant", Decimal("400"), "implant"),
                 BillLine("Toiletries", Decimal("100"), "toiletries"),

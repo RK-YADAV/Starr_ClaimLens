@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
@@ -42,6 +42,22 @@ _integration_thread: threading.Thread | None = None
 
 _TERMINAL_CORE_STATUSES = {"APPROVED", "REJECTED", "HELD", "PAID"}
 _NON_RETRYABLE_FAULTS = {"AUTH_FAILED", "VALIDATION_FAILED", "INVALID_REQUEST", "IDEMPOTENCY_CONFLICT", "POLICY_NOT_FOUND", "CLAIM_NOT_FOUND"}
+
+
+def _service_date(raw: str | None) -> str | None:
+    value = str(raw or "").strip()
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value[:10]).isoformat()
+    except ValueError:
+        pass
+    for pattern in ("%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%d %B %Y"):
+        try:
+            return datetime.strptime(value, pattern).date().isoformat()
+        except ValueError:
+            continue
+    return None
 
 
 class PolicyNotFound(RuntimeError):
@@ -301,12 +317,12 @@ class CoreClient:
             "policy_number": _find_text(root, "PolicyNumber") or policy_number,
             "plan_name": _find_text(root, "Plan") or _find_text(root, "PlanName"),
             "member_name": _find_text(root, "MemberName"),
-            "member_dob": _find_text(root, "DateOfBirth") or _find_text(root, "MemberDob"),
+            "member_dob": _service_date(_find_text(root, "DateOfBirth") or _find_text(root, "MemberDob")),
             "member_age": _find_text(root, "Age"),
             "member_gender": _find_text(root, "Gender"),
             "sum_insured": _find_text(root, "SumInsured"),
-            "start_date": _find_text(root, "FirstPolicyStartDate") or _find_text(root, "StartDate") or None,
-            "end_date": _find_text(root, "EndDate") or None,
+            "start_date": _service_date(_find_text(root, "FirstPolicyStartDate") or _find_text(root, "StartDate")),
+            "end_date": _service_date(_find_text(root, "EndDate")),
             "policy_status": _find_text(root, "Status") or None,
         }
 
@@ -319,16 +335,51 @@ def _soap_mode() -> str:
     return mode
 
 
-def submit(claim_id: str, decision: str, payable_amount: str | None) -> dict[str, Any]:
+def claim_payment_state(claim_id: str, db: Any | None = None) -> dict[str, Any]:
+    owns_db = db is None
+    db = db or database.connect()
+    try:
+        rows = [dict(row) for row in db.execute(
+            "SELECT * FROM soap_submissions WHERE claim_id=? ORDER BY decision_version DESC, created_at DESC",
+            (claim_id,),
+        ).fetchall()]
+    finally:
+        if owns_db:
+            db.close()
+    possible = any(
+        row.get("status") in {"pending", "failed"}
+        or (row.get("status") == "accepted" and str(row.get("core_status") or "").upper() != "REJECTED")
+        for row in rows
+    )
+    return {"may_have_been_sent": possible, "latest": rows[0] if rows else None, "submissions": rows}
+
+
+def submit(claim_id: str, decision: str, payable_amount: str | None, *, db: Any | None = None) -> dict[str, Any]:
     """Submit a claim decision either to the local mock or the HTTP outbox."""
     mode = _soap_mode()
-    db = database.connect()
+    owns_db = db is None
+    db = db or database.connect()
     try:
         latest = db.execute(
             "SELECT * FROM soap_submissions WHERE claim_id = ? ORDER BY decision_version DESC, created_at DESC LIMIT 1",
             (claim_id,),
         ).fetchone()
-        if latest and latest["decision"] == decision and (latest["payable_amount"] or "") == (payable_amount or ""):
+        def money_key(value: Any) -> Decimal | None:
+            if value in (None, ""):
+                return None
+            try:
+                return Decimal(str(value)).quantize(Decimal("0.01"))
+            except Exception:
+                return None
+        if latest and str(latest["decision"]).casefold() == str(decision).casefold() and money_key(latest["payable_amount"]) == money_key(payable_amount):
+            if latest["status"] == "failed" and mode == "http":
+                db.execute(
+                    "UPDATE soap_submissions SET status='pending', next_attempt_at=?, last_error=NULL, updated_at=? WHERE idempotency_key=?",
+                    (database.utcnow(), database.utcnow(), latest["idempotency_key"]),
+                )
+                if owns_db:
+                    db.commit()
+                return {**dict(latest), "status": "pending", "reused": True, "requeued": True}
             return {**dict(latest), "reused": True}
         version = (int(latest["decision_version"]) + 1) if latest else 1
         idem = hashlib.sha256(f"{claim_id}:v{version}".encode("utf-8")).hexdigest()
@@ -351,7 +402,8 @@ def submit(claim_id: str, decision: str, payable_amount: str | None) -> dict[str
                 ) VALUES (?, ?, 1, ?, ?, 'accepted', 1, ?, 'SIMULATED_ACCEPTED', ?, ?)""",
                 (legacy_key, claim_id, decision, payable_amount, corr, now, now),
             )
-            db.commit()
+            if owns_db:
+                db.commit()
             return {
                 "idempotency_key": legacy_key,
                 "claim_id": claim_id,
@@ -371,7 +423,8 @@ def submit(claim_id: str, decision: str, payable_amount: str | None) -> dict[str
             ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, 0, ?, ?, ?)""",
             (idem, claim_id, version, decision, payable_amount, sim, corr, now, now, now),
         )
-        db.commit()
+        if owns_db:
+            db.commit()
         return {
             "idempotency_key": idem,
             "claim_id": claim_id,
@@ -382,7 +435,8 @@ def submit(claim_id: str, decision: str, payable_amount: str | None) -> dict[str
             "reused": False,
         }
     finally:
-        db.close()
+        if owns_db:
+            db.close()
 
 
 def deliver_pending(client: CoreClient | None = None) -> int:
@@ -426,20 +480,21 @@ def deliver_pending(client: CoreClient | None = None) -> int:
             delivered += 1
         except SoapFaultError as exc:
             attempts = int(row["attempts"] or 0) + 1
-            terminal = exc.code in _NON_RETRYABLE_FAULTS or attempts >= 8
+            refused = exc.code in _NON_RETRYABLE_FAULTS
+            terminal = refused or attempts >= 8
             db = database.connect()
             try:
                 next_at = (datetime.now(timezone.utc) + timedelta(seconds=min(300, 2 ** attempts))).isoformat()
                 db.execute(
                     """UPDATE soap_submissions SET status=?, attempts=?, next_attempt_at=?,
                        last_error=?, updated_at=? WHERE idempotency_key=?""",
-                    ("failed" if terminal else "pending", attempts, None if terminal else next_at, str(exc), database.utcnow(), row["idempotency_key"]),
+                    ("rejected" if refused else "failed" if terminal else "pending", attempts, None if terminal else next_at, exc.code, database.utcnow(), row["idempotency_key"]),
                 )
                 db.commit()
             finally:
                 db.close()
             if terminal:
-                database.append_audit(row["claim_id"], "system", "core_submission_failed", {"error": str(exc)})
+                database.append_audit(row["claim_id"], "system", "core_submission_failed", {"error_code": exc.code, "definitive_refusal": refused})
         except Exception as exc:
             attempts = int(row["attempts"] or 0) + 1
             terminal = attempts >= 8
@@ -449,13 +504,13 @@ def deliver_pending(client: CoreClient | None = None) -> int:
                 db.execute(
                     """UPDATE soap_submissions SET status=?, attempts=?, next_attempt_at=?,
                        last_error=?, updated_at=? WHERE idempotency_key=?""",
-                    ("failed" if terminal else "pending", attempts, None if terminal else next_at, str(exc), database.utcnow(), row["idempotency_key"]),
+                    ("failed" if terminal else "pending", attempts, None if terminal else next_at, type(exc).__name__, database.utcnow(), row["idempotency_key"]),
                 )
                 db.commit()
             finally:
                 db.close()
             if terminal:
-                database.append_audit(row["claim_id"], "system", "core_submission_failed", {"error": str(exc)})
+                database.append_audit(row["claim_id"], "system", "core_submission_failed", {"error_type": type(exc).__name__, "may_have_been_sent": True})
     return delivered
 
 
@@ -597,18 +652,32 @@ def _reevaluate_ready_claims(policy_number: str, changed: dict[str, Any]) -> Non
     db = database.connect()
     audits: list[tuple[str, dict[str, Any]]] = []
     try:
-        claims = db.execute("SELECT claim_id, policy_number, result_json FROM claims WHERE upper(trim(policy_number))=? AND status='ready'", (policy_number,)).fetchall()
+        claims = db.execute("SELECT claim_id, policy_number, result_json, details_json, network_status, network_status_source FROM claims WHERE upper(trim(policy_number))=? AND status='ready'", (policy_number,)).fetchall()
         for claim in claims:
+            old_details = json.loads(claim["details_json"] or "{}")
+            fields = old_details.get("fields") or {}
+            if any(isinstance(value, dict) and value.get("provenance") == "human" for value in fields.values()):
+                continue
             rows = [dict(row) for row in db.execute("SELECT * FROM stored_files WHERE claim_id=?", (claim["claim_id"],)).fetchall()]
             docs = [_read_stored_file(row) for row in rows]
             hashes = [row["sha256"] for row in rows]
             before = json.loads(claim["result_json"] or "{}")
-            result, details, decision = evaluate_claim(claim["claim_id"], policy_number, docs, hashes, files=rows, record_fingerprints=False)
-            db.execute("UPDATE claims SET result_json=?, details_json=?, updated_at=?, recommendation_at=? WHERE claim_id=?",
+            network_status = bool(claim["network_status"]) if claim["network_status"] is not None else None
+            result, details, decision = evaluate_claim(
+                claim["claim_id"], policy_number, docs, hashes, files=rows,
+                record_fingerprints=False, network_status=network_status,
+                network_status_source=claim["network_status_source"],
+            )
+            db.execute("BEGIN IMMEDIATE")
+            if claim_payment_state(claim["claim_id"], db=db)["may_have_been_sent"]:
+                db.rollback()
+                continue
+            changed_row = db.execute("UPDATE claims SET result_json=?, details_json=?, updated_at=?, recommendation_at=? WHERE claim_id=? AND status='ready'",
                        (json.dumps(result, default=str), json.dumps(details, default=str), database.utcnow(), database.utcnow(), claim["claim_id"]))
-            audits.append((claim["claim_id"], {"changed_fields": changed,
-                "decision_before": before.get("decision"), "decision_after": decision.decision}))
-        db.commit()
+            if changed_row.rowcount:
+                audits.append((claim["claim_id"], {"changed_fields": changed,
+                    "decision_before": before.get("decision"), "decision_after": decision.decision}))
+            db.commit()
     finally: db.close()
     for claim_id, payload in audits:
         database.append_audit(claim_id, "system", "core-policy-sync", payload)

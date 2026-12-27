@@ -62,6 +62,13 @@ def _seed_ready_claim(claim_id: str = "WB-1", *, with_file: bool = False, data_d
             ) VALUES (?, 'TEST-POLICY', '[]', 'ready', ?, ?, ?, ?, ?)""",
             (claim_id, json.dumps(result), json.dumps(details), now, now, now),
         )
+        db.execute(
+            """INSERT OR REPLACE INTO core_policies(
+                policy_number, lookup_status, sum_insured, start_date, policy_status,
+                simulated, correlation_id, fetched_at, source_fingerprint
+            ) VALUES ('TEST-POLICY', 'found', '500000', '2020-01-01', 'ACTIVE', 1, 'test', ?, 'test')""",
+            (now,),
+        )
         if with_file and data_dir is not None:
             objects = data_dir / "objects" / claim_id
             objects.mkdir(parents=True, exist_ok=True)
@@ -290,7 +297,6 @@ def test_workbench_can_set_unknown_network_status_and_reevaluate(tmp_path, monke
             db.commit()
         finally:
             db.close()
-
         page = client.get("/workbench/claims/WB-NETWORK/view")
         assert "Claim type:</strong> Inpatient" in page.text
         assert "Network status:</strong> Unknown" in page.text
@@ -308,6 +314,160 @@ def test_workbench_can_set_unknown_network_status_and_reevaluate(tmp_path, monke
         assert saved["network_status_source"] == "officer"
         audit = database.audit_for("WB-NETWORK")
         assert any(event["action"] == "network_status_updated" for event in audit)
+
+
+def test_approval_is_idempotent_and_locks_claim_after_possible_payment(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "approval-lock"))
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_BOOTSTRAP_PASSWORD", BOOTSTRAP_PASSWORD)
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "true")
+    monkeypatch.setenv("SOAP_MODE", "mock")
+    monkeypatch.setattr(main, "start_worker", lambda: None)
+    monkeypatch.setattr(main, "stop_worker", lambda: None)
+    monkeypatch.setattr(main.soap, "start_integration", lambda: None)
+    monkeypatch.setattr(main.soap, "stop_integration", lambda: None)
+
+    with TestClient(main.app, base_url="https://testserver") as client:
+        admin = _login(client, "admin", BOOTSTRAP_PASSWORD)
+        _seed_ready_claim("WB-APPROVAL")
+        headers = {"X-CSRF-Token": admin["csrf_token"]}
+        first = client.post("/workbench/claims/WB-APPROVAL/actions", headers=headers, json={"action": "approve"})
+        assert first.status_code == 200, first.text
+        repeated = client.post("/workbench/claims/WB-APPROVAL/actions", headers=headers, json={"action": "approve"})
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["submission"]["idempotency_key"] == first.json()["submission"]["idempotency_key"]
+
+        changed = client.post("/workbench/claims/WB-APPROVAL/actions", headers=headers, json={"action": "approve", "payable_amount": "50.00"})
+        assert changed.status_code == 409
+        new_file = client.post(
+            "/workbench/claims/WB-APPROVAL/files/upload",
+            headers=headers,
+            files=[("files", ("new.pdf", b"%PDF-1.4 new evidence", "application/pdf"))],
+        )
+        assert new_file.status_code == 409
+        reevaluated = client.post("/workbench/claims/WB-APPROVAL/reevaluate", headers=headers)
+        assert reevaluated.status_code == 409
+        policy_update = client.post("/workbench/claims/WB-APPROVAL/policy", headers=headers, data={"policy_number": "P2"})
+        assert policy_update.status_code == 409
+        rejected = client.post("/workbench/claims/WB-APPROVAL/actions", headers=headers, json={"action": "reject", "reason": "Senior review"})
+        assert rejected.status_code == 200
+        audit = database.audit_for("WB-APPROVAL")
+        assert any(event["action"] == "payment_not_recalled_after_core_submission" for event in audit)
+        assert audit[-2]["payload"].get("payment_not_recalled") is True
+
+
+def test_senior_override_to_approve_reaches_core_and_refused_submission_allows_correction(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "approval-override"))
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_BOOTSTRAP_PASSWORD", BOOTSTRAP_PASSWORD)
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "true")
+    monkeypatch.setenv("SOAP_MODE", "mock")
+    monkeypatch.setattr(main, "start_worker", lambda: None)
+    monkeypatch.setattr(main, "stop_worker", lambda: None)
+    monkeypatch.setattr(main.soap, "start_integration", lambda: None)
+    monkeypatch.setattr(main.soap, "stop_integration", lambda: None)
+
+    with TestClient(main.app, base_url="https://testserver") as client:
+        admin = _login(client, "admin", BOOTSTRAP_PASSWORD)
+        _seed_ready_claim("WB-OVERRIDE")
+        db = database.connect()
+        try:
+            result = json.loads(db.execute("SELECT result_json FROM claims WHERE claim_id='WB-OVERRIDE'").fetchone()[0])
+            result["decision"] = "reject"
+            result["payable_amount"] = "0.00"
+            db.execute("UPDATE claims SET result_json=? WHERE claim_id='WB-OVERRIDE'", (json.dumps(result),))
+            db.execute(
+                "INSERT INTO soap_submissions(idempotency_key,claim_id,decision_version,decision,payable_amount,status,simulated,correlation_id,response_code,created_at,updated_at) VALUES ('refused-key','WB-OVERRIDE',1,'approve','80.00','rejected',0,'corr','INVALID_REQUEST',?,?)",
+                (database.utcnow(), database.utcnow()),
+            )
+            db.commit()
+        finally:
+            db.close()
+        response = client.post(
+            "/workbench/claims/WB-OVERRIDE/actions",
+            headers={"X-CSRF-Token": admin["csrf_token"]},
+            json={"action": "override", "decision": "approve", "payable_amount": "90.00", "reason": "Corrected after core refusal"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["submission"]["status"] == "accepted"
+        db = database.connect()
+        try:
+            rows = db.execute("SELECT decision,payable_amount FROM soap_submissions WHERE claim_id='WB-OVERRIDE' ORDER BY rowid").fetchall()
+        finally:
+            db.close()
+        assert [(row["decision"], row["payable_amount"]) for row in rows][-1] == ("approve", "90.00")
+
+
+def test_approval_rechecks_policy_year_balance_including_other_pending_approval(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "approval-balance"))
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_BOOTSTRAP_PASSWORD", BOOTSTRAP_PASSWORD)
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "true")
+    monkeypatch.setenv("SOAP_MODE", "mock")
+    monkeypatch.setattr(main, "start_worker", lambda: None)
+    monkeypatch.setattr(main, "stop_worker", lambda: None)
+    monkeypatch.setattr(main.soap, "start_integration", lambda: None)
+    monkeypatch.setattr(main.soap, "stop_integration", lambda: None)
+
+    with TestClient(main.app, base_url="https://testserver") as client:
+        admin = _login(client, "admin", BOOTSTRAP_PASSWORD)
+        _seed_ready_claim("WB-BALANCE")
+        db = database.connect()
+        try:
+            now = database.utcnow()
+            other = {"decision": "approve", "payable_amount": "499950.00", "fields": {"admission_date": "2026-06-01"}}
+            db.execute(
+                "INSERT INTO claims(claim_id,policy_number,file_urls,status,result_json,created_at,updated_at) VALUES ('OTHER-PENDING','TEST-POLICY','[]','decided',?,?,?)",
+                (json.dumps(other), now, now),
+            )
+            db.execute(
+                "INSERT INTO soap_submissions(idempotency_key,claim_id,decision_version,decision,payable_amount,status,simulated,correlation_id,created_at,updated_at) VALUES ('other-pending-key','OTHER-PENDING',1,'approve','499950.00','pending',0,'corr',?,?)",
+                (now, now),
+            )
+            db.commit()
+        finally:
+            db.close()
+        response = client.post(
+            "/workbench/claims/WB-BALANCE/actions",
+            headers={"X-CSRF-Token": admin["csrf_token"]},
+            json={"action": "approve"},
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"] == "payable_exceeds_remaining_sum_insured"
+        db = database.connect()
+        try:
+            assert db.execute("SELECT COUNT(*) FROM soap_submissions WHERE claim_id='WB-BALANCE'").fetchone()[0] == 0
+        finally:
+            db.close()
+
+
+def test_policy_pdf_upload_never_overwrites_different_content(tmp_path, monkeypatch):
+    data_dir = tmp_path / "policy-upload-data"
+    fake_repo = tmp_path / "repo"
+    policy_dir = fake_repo / "policies"
+    policy_dir.mkdir(parents=True)
+    existing = policy_dir / "version.pdf"
+    existing.write_bytes(b"%PDF-1.4 original")
+    monkeypatch.setattr(main, "__file__", str(fake_repo / "copilot" / "main.py"))
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_BOOTSTRAP_PASSWORD", BOOTSTRAP_PASSWORD)
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "true")
+    monkeypatch.setattr(main, "start_worker", lambda: None)
+    monkeypatch.setattr(main, "stop_worker", lambda: None)
+    monkeypatch.setattr(main.soap, "start_integration", lambda: None)
+    monkeypatch.setattr(main.soap, "stop_integration", lambda: None)
+
+    with TestClient(main.app, base_url="https://testserver") as client:
+        admin = _login(client, "admin", BOOTSTRAP_PASSWORD)
+        headers = {"X-CSRF-Token": admin["csrf_token"]}
+        conflict = client.post(
+            "/workbench/policies/upload",
+            headers=headers,
+            files={"file": ("version.pdf", b"%PDF-1.4 replacement", "application/pdf")},
+        )
+        assert conflict.status_code == 409
+        assert existing.read_bytes() == b"%PDF-1.4 original"
 
 
 def test_workbench_file_path_traversal_blocked(tmp_path, monkeypatch):

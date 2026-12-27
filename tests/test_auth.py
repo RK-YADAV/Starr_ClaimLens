@@ -35,6 +35,13 @@ def _insert_ready_claim(claim_id: str = "AUTH-CLAIM-1") -> None:
             ) VALUES (?, 'TEST-POLICY', '[]', 'ready', ?, '{}', ?, ?, ?)""",
             (claim_id, json.dumps(result), now, now, now),
         )
+        db.execute(
+            """INSERT OR REPLACE INTO core_policies(
+                policy_number, lookup_status, sum_insured, start_date, simulated,
+                correlation_id, fetched_at, source_fingerprint
+            ) VALUES ('TEST-POLICY', 'found', '100000.00', '2020-01-01', 1, 'test', ?, 'test')""",
+            (now,),
+        )
         db.commit()
     finally:
         db.close()

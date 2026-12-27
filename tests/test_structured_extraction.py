@@ -4,6 +4,7 @@ from copilot.structured import (
     age_on,
     categorise,
     clean_diagnosis,
+    clean_name,
     classify_page,
     extract_claim,
     PageData,
@@ -51,6 +52,31 @@ def test_classify_page_and_extract_claim():
     assert details["policy_context"]["plan_name"] == "Starr Family Floater"
     assert facts.fields["total_billed"].value == Decimal("11000.00")
     assert reasons == []
+
+
+def test_pipe_separated_label_values_are_extracted():
+    docs = [{
+        "file_id": "discharge-1",
+        "filename": "discharge.pdf",
+        "pages": [(1, "Final Diagnosis:\nDiagnosis: | Pneumonia (J18.9)\nAdmission Date: | 2026-10-14")],
+    }]
+    facts, details, _reasons = extract_claim(docs)
+    assert facts.fields["diagnosis"].value == "Pneumonia"
+    assert facts.policy_context["diagnosis_code"] == "J18.9"
+    assert facts.fields["admission_date"].value == "2026-10-14"
+
+
+def test_policy_card_classification_accepts_multiline_labels_and_ocr_names():
+    text = "Policy No: STH2400123\nPlan Name: Starr Smart Health\nSum Insured: 500000"
+    assert classify_page(text) == "policy_card"
+    docs = [{"file_id": "card", "filename": "card.pdf", "pages": [(1, "Member Name: lyer\nMember Name: PrakashSaxena")]}]
+    facts, _details, _reasons = extract_claim(docs)
+    assert facts.fields["patient_name"].value == "Iyer"
+    assert clean_name("PrakashSaxena") == "Prakash Saxena"
+
+
+def test_clean_diagnosis_repairs_garbled_pneumonia_icd_code():
+    assert clean_diagnosis("Pneumonia ()18.9)") == ("Pneumonia", "J18.9")
 
 
 def test_parse_bill_pairs_separate_description_and_amount_columns():

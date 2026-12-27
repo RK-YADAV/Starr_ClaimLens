@@ -16,7 +16,8 @@ class RuleEdgeTests(unittest.TestCase):
     def test_full_approve_when_payable_matches_billed_lines(self):
         facts = ClaimFacts(
             fields={
-                "total_billed": FieldValue(Decimal("150.00"), "extracted", None, None)
+                "total_billed": FieldValue(Decimal("150.00"), "extracted", None, None),
+                "diagnosis": FieldValue("Infection", "extracted", None, None),
             },
             lines=[
                 BillLine("Room", Decimal("100.00"), "room"),
@@ -31,7 +32,8 @@ class RuleEdgeTests(unittest.TestCase):
     def test_copay_applies_only_when_member_age_meets_minimum(self):
         facts = ClaimFacts(
             fields={
-                "total_billed": FieldValue(Decimal("100.00"), "extracted", None, None)
+                "total_billed": FieldValue(Decimal("100.00"), "extracted", None, None),
+                "diagnosis": FieldValue("Infection", "extracted", None, None),
             },
             lines=[BillLine("Service", Decimal("100.00"), "service")],
             policy_context={"member_age": 65},
