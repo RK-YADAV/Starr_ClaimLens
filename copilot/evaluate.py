@@ -633,10 +633,11 @@ def evaluate_extracted_claim(
         )
         span.set_attribute("correctness.status", correctness_status)
         span.set_attribute("correctness.validator", "deterministic_adjudication_validator")
-        span.set_attribute(
-            "correctness.checks.count",
-            5 if llm_result.get("status") in {"ok", "rejected"} else 0,
-        )
+        span.set_attribute("correctness.checks.total", 5)
+        if llm_result.get("status") == "ok":
+            span.set_attribute("correctness.checks.passed", 5)
+        elif llm_result.get("status") != "rejected":
+            span.set_attribute("correctness.checks.run", 0)
         span.set_attribute("llm.status", str(llm_result.get("status") or "unknown"))
     return result, details, decision
 

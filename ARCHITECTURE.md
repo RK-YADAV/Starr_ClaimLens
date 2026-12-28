@@ -63,7 +63,10 @@ Full claim view provides:
 | `POST /workbench/claims/upload` | Officer claim upload |
 | `POST /workbench/claims/{claim_id}/actions` | Officer review/action endpoint |
 | `GET /healthz`, `GET /ops/readiness` | Health and readiness |
-| `GET /docs` | FastAPI OpenAPI UI |
+| `GET /openapi.json` | Generated OpenAPI 3 schema |
+| `GET /docs`, `GET /redoc` | Swagger UI and ReDoc API references |
+
+FastAPI generates the schema from the request models and route definitions. Endpoints are grouped by authentication, health, evaluation, claims, workbench, policies, and operations. The production Nginx image proxies these three API reference paths to the backend so they are also reachable through the frontend Application URL. The reference describes the API contract; authenticated routes still enforce normal session, role, and CSRF checks.
 
 Authentication uses local account records, Argon2id password hashes, server-side sessions, role dependencies, CSRF checks for state-changing actions, session expiry, and login throttling. The first admin is created only when the database is empty and `ADMIN_BOOTSTRAP_PASSWORD` is set to a unique password with at least 12 characters.
 
@@ -100,7 +103,9 @@ The repository also includes `copilot/agents/orchestrator.py`, an explicit four-
 
 The notice validator checks the schema and required text, unchanged decision/payable/reason-code fields, decision consistency, unsupported numeric claims, and unsupported reason codes. Claim chat validates candidate fact IDs, cited-fact support, decision consistency, and other response constraints before showing AI-generated text. The API returns correctness metadata and the frontend displays it. The `claim.ai.notice_validation`, `claim.ai.chat_correctness`, and `claim.ai.summary_correctness` spans record the validator, result, and check count without storing prompts or generated content.
 
-These are application-level consistency and grounding checks. They do not independently verify OCR truth, policy completeness, or the semantic accuracy of every clause explanation. No separate model-as-judge call is implemented.
+These are application-level consistency and grounding checks. During claim processing, including re-evaluation, a second Azure call runs an advisory correctness judge. It receives the notice system prompt as a rubric, the structured adjudication payload, the validated notice when available (otherwise a structured adjudication snapshot), and allow-listed metadata from the current OpenTelemetry spans. The judge returns a 0–100 overall score, dimension scores for decision consistency, evidence grounding, and system-prompt adherence, plus a short rationale and issues. A score of 90–100 maps to pass, 70–89 to review, and 0–69 to fail. The result is stored in claim details and the `claim.ai.correctness_judge` span. The judge cannot change the deterministic decision.
+
+The judge request does not include raw OCR text, prompts from documents, full trace attributes, or patient names. Trace metadata is operational context, not proof of correctness. This is still a model opinion: it does not independently verify OCR truth, policy completeness, or the semantic accuracy of every clause explanation. When Azure is unavailable, the result remains not evaluated.
 
 ### 3.7 SOAP/core adapter
 
@@ -118,6 +123,7 @@ sequenceDiagram
   participant OCR as OCR and guardrail
   participant Rules as Deterministic evaluator
   participant LLM as Optional Foundry
+  participant Judge as Correctness judge
 
   Officer->>UI: Submit claim or evidence
   UI->>API: Authenticated upload/intake request
@@ -131,6 +137,8 @@ sequenceDiagram
   Rules->>LLM: Optional bounded language-only payload
   LLM-->>Rules: Draft notice/summary
   Rules->>Rules: Validate generated fields and grounding constraints
+  Rules->>Judge: Advisory correctness request with allow-listed trace context
+  Judge-->>Rules: Score, dimensions, rationale, and issues
   Worker->>DB: Store final state and trace spans
   UI->>API: Fetch claim, documents, trace
   API-->>UI: Review data and correctness metadata
@@ -154,7 +162,7 @@ sequenceDiagram
 | `soap_submissions`, `core_policies` | Submission/reconciliation and cached core-policy records |
 | `bill_fingerprints` | Duplicate bill detection state |
 
-The trace exporter persists ended claim spans to SQLite. The full-claim view retrieves them from `/workbench/claims/{claim_id}/trace`. Span attributes include document scan status/counts, measured OCR confidence when available, and correctness result/check count. They exclude OCR content and model prompts/answers. The current trace store is local to the application database; it is not an Azure Monitor exporter. Scans are traced during document extraction/re-evaluation; chat and summary correctness are traced when those actions run. PDFium embedded-text and some vision paths do not emit a confidence score. Existing historical spans are not backfilled.
+The trace exporter persists ended claim spans to SQLite. The full-claim view retrieves them from `/workbench/claims/{claim_id}/trace`. Span attributes include document scan status/counts, measured OCR confidence when available, deterministic correctness results, and judge score/verdict. They exclude OCR content and model prompts/answers. The current trace store is local to the application database; it is not an Azure Monitor exporter. Scans and the LLM judge run during claim processing and re-evaluation; chat correctness is traced when chat runs. PDFium embedded-text and some vision paths do not emit a confidence score. Existing historical spans are not backfilled.
 
 ## 6. Security and trust boundaries
 

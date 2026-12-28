@@ -109,6 +109,13 @@ def test_eval_hook_disabled_and_duplicate_conflict(tmp_path, monkeypatch):
         assert root_page.status_code == 200
         assert root_page.json()["service"] == "ClaimLens API"
         assert client.get("/docs").status_code == 200
+        schema = client.get("/openapi.json")
+        assert schema.status_code == 200
+        schema_body = schema.json()
+        assert schema_body["info"]["title"] == "Starr Health Claims Copilot"
+        assert "/workbench/claims/{claim_id}/reevaluate" in schema_body["paths"]
+        assert "Workbench" in schema_body["paths"]["/workbench/claims/{claim_id}/reevaluate"]["post"]["tags"]
+        assert client.get("/redoc").status_code == 200
         assert client.post(
             "/api/eval/claims",
             json={
