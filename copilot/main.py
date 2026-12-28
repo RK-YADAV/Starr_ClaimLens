@@ -425,6 +425,7 @@ def _reevaluate_stored_claim(claim_id: str, actor: str) -> dict[str, Any]:
             "sha256": d["sha256"],
             "classification": d["classification"],
             "page_count": d["page_count"],
+            "prompt_injection": d.get("prompt_injection"),
             "object_path": d["object_path"],
         }
         for d in documents
@@ -511,12 +512,19 @@ def workbench_claim_chat(
         if str(exc).startswith("claim_not_found:"):
             raise HTTPException(404, "claim_not_found") from exc
         raise
-    reply = ClaimChatbotAgent().answer(
-        claim_context,
-        body.question,
-        history=[turn.model_dump() for turn in body.history],
-        language=body.language,
-    )
+    with claim_span("claim.ai.chat_correctness", claim_id) as span:
+        reply = ClaimChatbotAgent().answer(
+            claim_context,
+            body.question,
+            history=[turn.model_dump() for turn in body.history],
+            language=body.language,
+        )
+        correctness = reply.get("correctness") or {}
+        span.set_attribute("correctness.status", str(correctness.get("status") or "not_evaluated"))
+        span.set_attribute("correctness.validator", str(correctness.get("method") or "unknown"))
+        span.set_attribute("correctness.checks.count", len(correctness.get("checks") or []))
+        if correctness.get("llm_candidate"):
+            span.set_attribute("correctness.llm_candidate", str(correctness["llm_candidate"]))
     return {"claim_id": claim_id, **reply}
 
 
@@ -534,7 +542,19 @@ def workbench_generate_claim_summary(
     result = _result_from_row(row) or {}
     details = json.loads(row["details_json"]) if row.get("details_json") else {}
     payload = payload_from_claim(result, details)
-    handoff = hand_over_to_llm(payload)
+    with claim_span("claim.ai.summary_correctness", claim_id) as span:
+        handoff = hand_over_to_llm(payload)
+        llm_result = handoff.get("llm_result") or {}
+        span.set_attribute(
+            "correctness.status",
+            "passed" if llm_result.get("status") == "ok" else "failed" if llm_result.get("status") == "rejected" else "not_evaluated",
+        )
+        span.set_attribute("correctness.validator", "deterministic_adjudication_validator")
+        span.set_attribute(
+            "correctness.checks.count",
+            5 if llm_result.get("status") in {"ok", "rejected"} else 0,
+        )
+        span.set_attribute("llm.status", str(llm_result.get("status") or "unknown"))
     details["adjudication_payload"] = payload.as_dict()
     details["llm_handoff"] = handoff
     db = database.connect()
@@ -565,6 +585,12 @@ def workbench_generate_claim_summary(
         "diagnostic": llm_result.get("diagnostic"),
         "model": llm_result.get("model"),
         "response": response,
+        "correctness": {
+            "status": "passed" if llm_result.get("status") == "ok" else "failed" if llm_result.get("status") == "rejected" else "not_evaluated",
+            "method": "deterministic_adjudication_validator",
+            "checks": ["decision_unchanged", "payable_amount_unchanged", "reason_codes_unchanged", "no_unsupported_numbers", "no_unsupported_reason_codes"],
+            "error": llm_result.get("error"),
+        },
     }
 
 

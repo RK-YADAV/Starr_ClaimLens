@@ -302,6 +302,7 @@ def _process_claim(claim_id: str) -> None:
             "sha256": row["sha256"],
             "classification": document["classification"],
             "page_count": row["page_count"],
+            "prompt_injection": document.get("prompt_injection"),
             "object_path": row["object_path"],
         }
         for row, document in zip(document_rows, documents)

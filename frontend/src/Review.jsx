@@ -89,6 +89,10 @@ export default function Review({id,user,full,onFull,onChanged,onError}) {
       <div className="section-head"><strong>{doc.doc_name}</strong><a href={fileUrl(doc.source_url)} target="_blank" rel="noreferrer">Open source ↗</a></div>
       <p className="muted">{title(doc.classification)} · {doc.doc_type} · {doc.page_count} page(s)</p>
       <div className="doc-meta"><span>{doc.extractor_used}</span><span>{doc.overall_score==null?'Not scored':Math.round(doc.overall_score*100)+'% confidence'}</span></div>
+      <div className={doc.prompt_injection?.status==='review'?'warning':'callout'}><strong>Prompt injection scan: {doc.prompt_injection?.status==='review'?'Review needed':'No indicators found'}</strong>
+        {doc.prompt_injection?.status==='review'&&<p>{doc.prompt_injection.findings.map(f=>`Page ${f.page}: ${f.codes.map(title).join(', ')}`).join(' · ')}. Treat the OCR as untrusted and verify the page.</p>}
+        <small>{doc.prompt_injection?.pages_scanned||0} page(s) scanned. This pattern check can miss indirect or unusual attacks.</small>
+      </div>
       <details><summary>Extraction diagnostics</summary><p>{doc.quality_rationale?.routing_reason}</p>
         <DataTable headers={['Page','Confidence']} rows={(doc.quality_rationale?.page_scores||[]).map(p=>[p.page,p.score==null?'Not scored':Math.round(p.score*100)+'%'])}/>
         <p>{doc.quality_rationale?.agent_recommendation}</p>
@@ -135,7 +139,7 @@ export default function Review({id,user,full,onFull,onChanged,onError}) {
           <p className="muted">Source: {title(claim.narrative?.generation_source)}</p>{notice.map((p,i)=><p key={i}>{p}</p>)}</>}
       </section>
       <section className="panel inline"><button className="secondary" disabled={busy} onClick={async()=>setReconciliation(await run('/reconciliation'))}>Core reconciliation</button>
-        <button className="secondary" disabled={busy} onClick={async()=>{const data=await run('/generate-summary');if(data)setSummaryStatus(data.status==='ok'?'Summary generated':[data.error,data.diagnostic?`provider: ${data.diagnostic}`:''].filter(Boolean).join(' · ')||'Summary unavailable');}}>Generate summary</button>
+        <button className="secondary" disabled={busy} onClick={async()=>{const data=await run('/generate-summary');if(data)setSummaryStatus(data.status==='ok'?`Summary generated · Correctness ${data.correctness?.status||'not evaluated'}`:[data.error,data.diagnostic?`provider: ${data.diagnostic}`:'',`Correctness ${data.correctness?.status||'not evaluated'}`].filter(Boolean).join(' · ')||'Summary unavailable');}}>Generate summary</button>
         {summaryStatus&&<span role="status">{summaryStatus}</span>}{reconciliation&&<pre>{JSON.stringify(reconciliation,null,2)}</pre>}</section>
       {actions}
       <section className="panel"><button className="secondary" onClick={()=>setChatOpen(!chatOpen)}>{chatOpen?'Close':'Ask'} Claim Copilot</button>
@@ -143,6 +147,7 @@ export default function Review({id,user,full,onFull,onChanged,onError}) {
           {chat.map((t,i)=><div className="chat" key={i}><strong>{t.q}</strong><p>{typeof t.a?.answer==='string'?t.a.answer:JSON.stringify(t.a?.answer||t.a)}</p>
             {t.a?.sections?.breakdown?.length>0&&<ul>{t.a.sections.breakdown.map((line,j)=><li key={j}>{typeof line==='string'?line:line.text||line.detail||JSON.stringify(line)}</li>)}</ul>}
             {t.a?.citations?.length>0&&<div className="inline">{t.a.citations.map((c,j)=><a key={j} href={c.file_id?fileUrl(claimPath(id)+'/files/'+c.file_id):undefined} target="_blank" rel="noreferrer">{c.label||c.filename||c.section||'Evidence'}{c.page?` · page ${c.page}`:''}</a>)}</div>}
+            <small>Correctness: {t.a?.correctness?.status||'not evaluated'} · {t.a?.correctness?.method||'—'}</small>
             <small>{t.a?.mode==='llm'?`${t.a.provider||'Microsoft Foundry'} · ${t.a.model||''}`:`Offline grounded · ${t.a?.fallback_reason||'local'}`}</small></div>)}
           <form className="inline" onSubmit={ask}><input value={question} onChange={e=>setQuestion(e.target.value)} placeholder="Ask about this claim" required/><button disabled={busy}>Send</button></form></>}</section>
     </>:<>
@@ -164,6 +169,10 @@ const traceNames={
   'claim.analysis':'Analyze claim',
   'claim.fact_extraction':'Extract claim facts',
   'claim.deterministic_adjudication':'Apply policy and calculate recommendation',
+  'claim.document.prompt_injection_scan':'Scan evidence for prompt injection',
+  'claim.ai.notice_validation':'Evaluate notice correctness',
+  'claim.ai.chat_correctness':'Evaluate chat correctness',
+  'claim.ai.summary_correctness':'Evaluate summary correctness',
 };
 function traceDurationMs(span){return Math.max(0,(span.end_time_ns-span.start_time_ns)/1e6);}
 function traceDuration(span){
@@ -181,6 +190,8 @@ function traceDetails(attrs={}){
   if(attrs['document.sha256_prefix'])parts.push(`SHA-256 ${attrs['document.sha256_prefix']}…`);
   if(attrs['document.classification'])parts.push(title(attrs['document.classification']));
   if(attrs['document.pages']!=null)parts.push(`${attrs['document.pages']} page(s)`);
+  if(attrs['document.ocr.confidence.scored']===true&&attrs['document.ocr.confidence']!=null)parts.push(`OCR confidence ${Math.round(attrs['document.ocr.confidence']*100)}%`);
+  else if(attrs['document.ocr.confidence.scored']===false)parts.push('OCR confidence not emitted by extractor');
   if(attrs['soap.operation'])parts.push(attrs['soap.operation']);
   if(attrs['soap.correlation_id'])parts.push(`Correlation ${attrs['soap.correlation_id']}`);
   if(attrs['soap.mode'])parts.push(attrs['soap.mode']==='mock'?'Mock SOAP':'Live SOAP');
@@ -196,6 +207,14 @@ function traceDetails(attrs={}){
   if(attrs['claim.decision'])parts.push(`Recommendation: ${title(attrs['claim.decision'])}`);
   if(attrs['claim.type'])parts.push(`Claim type: ${title(attrs['claim.type'])}`);
   if(attrs['claim.policy.version'])parts.push(`Policy version: ${attrs['claim.policy.version']}`);
+  if(attrs['guardrail.status'])parts.push(`Prompt injection scan: ${attrs['guardrail.status']}`);
+  if(attrs['guardrail.pages.scanned']!=null)parts.push(`${attrs['guardrail.pages.scanned']} page(s) scanned`);
+  if(attrs['guardrail.pages.flagged']!=null)parts.push(`${attrs['guardrail.pages.flagged']} page(s) flagged`);
+  if(attrs['correctness.status'])parts.push(`Correctness: ${attrs['correctness.status']}`);
+  if(attrs['correctness.validator'])parts.push(`Validator: ${attrs['correctness.validator']}`);
+  if(attrs['correctness.checks.count']!=null)parts.push(`${attrs['correctness.checks.count']} checks`);
+  if(attrs['correctness.llm_candidate'])parts.push(`AI candidate: ${attrs['correctness.llm_candidate']}`);
+  if(attrs['llm.status'])parts.push(`AI status: ${attrs['llm.status']}`);
   if(attrs['error.code'])parts.push(`Stopped at: ${attrs['error.code']}`);
   return parts.join(' · ');
 }

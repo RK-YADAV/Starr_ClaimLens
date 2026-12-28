@@ -16,6 +16,8 @@ from copilot.models import (
     FIELD_NAMES,
 )
 from copilot.ocr import OcrDocumentResult, run_ocr
+from copilot.guardrails import scan_document_pages
+from copilot.tracing import claim_span
 
 MONEY_RE = re.compile(r"(?:₹|INR|Rs\.?\s*)?\s*([\d,]+(?:\.\d{1,2})?)", re.I)
 DATE_RE = re.compile(
@@ -46,8 +48,43 @@ def ocr_storage_json(ocr_doc: OcrDocumentResult) -> str:
 
 
 def extraction_document(row: dict, pages: list[dict], classification: str) -> dict:
+    confidence_by_page: list[float] = []
+    for page in pages:
+        score = page.get("confidence")
+        if not isinstance(score, (int, float)):
+            line_scores = [
+                line.get("confidence")
+                for line in page.get("line_provenance", [])
+                if isinstance(line, dict)
+                and isinstance(line.get("confidence"), (int, float))
+            ]
+            score = sum(line_scores) / len(line_scores) if line_scores else None
+        if isinstance(score, (int, float)):
+            confidence_by_page.append(float(score))
+    ocr_confidence = (
+        round(sum(confidence_by_page) / len(confidence_by_page), 2)
+        if confidence_by_page
+        else None
+    )
+    claim_id = row.get("claim_id")
+    if isinstance(claim_id, str) and claim_id:
+        with claim_span(
+            "claim.document.prompt_injection_scan",
+            claim_id,
+            attributes={"document.pages": len(pages)},
+        ) as span:
+            prompt_injection = scan_document_pages(pages)
+            span.set_attribute("guardrail.status", prompt_injection["status"])
+            span.set_attribute("guardrail.pages.scanned", prompt_injection["pages_scanned"])
+            span.set_attribute("guardrail.pages.flagged", len(prompt_injection["findings"]))
+            span.set_attribute("document.ocr.confidence.scored", ocr_confidence is not None)
+            if ocr_confidence is not None:
+                span.set_attribute("document.ocr.confidence", ocr_confidence)
+    else:
+        prompt_injection = scan_document_pages(pages)
     return {"file_id": row["file_id"], "filename": row["filename"], "sha256": row["sha256"],
             "classification": classification,
+            "prompt_injection": prompt_injection,
             "pages": [(p["page"], p["text"]) for p in pages],
             "page_provenance": [p.get("line_provenance", []) for p in pages],
             "page_quality": [{"page": p["page"], "score": p.get("quality_score"),

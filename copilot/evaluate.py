@@ -620,10 +620,24 @@ def evaluate_extracted_claim(
         citations=filtered_citations,
     )
     details["adjudication_payload"] = adjudication_payload.as_dict()
-    details["llm_handoff"] = hand_over_to_llm(
-        adjudication_payload,
-        client=llm_client,
-    )
+    with claim_span("claim.ai.notice_validation", claim_id) as span:
+        details["llm_handoff"] = hand_over_to_llm(
+            adjudication_payload,
+            client=llm_client,
+        )
+        llm_result = details["llm_handoff"].get("llm_result") or {}
+        correctness_status = (
+            "passed" if llm_result.get("status") == "ok"
+            else "failed" if llm_result.get("status") == "rejected"
+            else "not_evaluated"
+        )
+        span.set_attribute("correctness.status", correctness_status)
+        span.set_attribute("correctness.validator", "deterministic_adjudication_validator")
+        span.set_attribute(
+            "correctness.checks.count",
+            5 if llm_result.get("status") in {"ok", "rejected"} else 0,
+        )
+        span.set_attribute("llm.status", str(llm_result.get("status") or "unknown"))
     return result, details, decision
 
 
