@@ -3,11 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
-
 import yaml
 
 from copilot.rules import ClauseRef, PolicyRules, WaitingPeriod
+from copilot.policy_paths import policy_data_dir
 
 
 def _clause(raw: object) -> ClauseRef | None:
@@ -51,7 +50,7 @@ def _index_contains_clause(index: object, reference: ClauseRef) -> bool:
 
 def policy_for_number(policy_number: str) -> PolicyRules:
     """Load an explicitly mapped policy file; missing or invalid data stays unresolved."""
-    root = Path(__file__).resolve().parent.parent / "policies"
+    root = policy_data_dir()
     found = None
     for path in root.glob("*/v*/rules.yaml"):
         text = path.read_text(encoding="utf-8")

@@ -93,7 +93,7 @@ The scanner is pattern-based. It can miss indirect or novel prompt injection and
 
 The API pipeline calls `extract_claim_facts` and then `evaluate_extracted_claim` from `copilot/evaluate.py`. Structured fields and bill lines retain provenance where available. Rules use `Decimal` arithmetic and create calculation steps, reason codes, flags, and clause references. Missing evidence, unknown policy mappings, or unsupported terms can result in a query or unresolved payable rather than a guessed calculation.
 
-Policy registry entries in `policies/registry.yaml` select a version by admission date. Current version boundaries are v1 through 2026-12-31 and v2 from 2027-01-01. M7 v2 includes the configured day-care and network co-pay behavior. Rule files and clause metadata are under `policies/`; see `docs/IMPLEMENTATION_GUIDE.md` before adding or activating a policy profile.
+Policy registry entries in `${POLICIES_DIR}/registry.yaml` select a version by admission date. `POLICIES_DIR` defaults to the repository `policies/` directory for native development and can point to a mounted directory outside the repository. Current version boundaries are v1 through 2026-12-31 and v2 from 2027-01-01. M7 v2 includes the configured day-care and network co-pay behavior. Rule files and clause metadata live in the external policy directory; see `docs/IMPLEMENTATION_GUIDE.md` before adding or activating a policy profile.
 
 The repository also includes `copilot/agents/orchestrator.py`, an explicit four-agent workflow abstraction (assessor, policy checker, risk analyst, communication agent). The live API claim pipeline currently uses the shared extraction and deterministic evaluation functions directly; the standalone orchestrator should not be described as the runtime path for every API claim.
 
@@ -149,7 +149,7 @@ sequenceDiagram
 
 ## 5. State and storage
 
-`DATA_DIR` is the persistence root. The main database is `DATA_DIR/claims.sqlite3`; retrieved/uploaded document objects are under `DATA_DIR/objects/<claim_id>/`.
+`DATA_DIR` is the persistence root. The main database is `DATA_DIR/claims.sqlite3`; retrieved/uploaded document objects are under `DATA_DIR/objects/<claim_id>/`. Policy rules, registry, and wording files are read from `POLICIES_DIR` and are not copied into the backend image. The claims evaluation-file server is optional and uses a separate external claims directory only when the Compose `evaluation` profile is enabled.
 
 | SQLite table group | Stored data |
 | --- | --- |

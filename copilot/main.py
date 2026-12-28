@@ -24,6 +24,7 @@ from copilot import database, soap
 from copilot.document_diagnostics import _build_document_diagnostics
 from copilot.evaluate import _available_sum_insured, evaluate_claim
 from copilot.correctness_eval import evaluate_correctness
+from copilot.policy_paths import policy_data_dir
 from copilot import auth
 from copilot.agents.chatbot import ClaimChatbotAgent
 from copilot.agents.context import build_claim_context
@@ -803,7 +804,7 @@ async def workbench_upload_policy(
     data = await file.read()
     if not data or not data.startswith(b"%PDF-"):
         raise HTTPException(422, "valid_pdf_required")
-    policies_dir = Path(__file__).resolve().parent.parent / "policies"
+    policies_dir = policy_data_dir()
     policies_dir.mkdir(parents=True, exist_ok=True)
     target = policies_dir / safe_name
     if target.exists() and hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(data).digest():
@@ -817,7 +818,7 @@ async def workbench_upload_policy(
 def workbench_policies(
     _user: dict[str, str] = Depends(auth.require_roles(*auth.ROLES)),
 ) -> list[dict[str, str]]:
-    policies_dir = Path(__file__).resolve().parent.parent / "policies"
+    policies_dir = policy_data_dir()
     if not policies_dir.is_dir():
         return []
     return [
@@ -1465,11 +1466,8 @@ def workbench_policy_wording(
     version = str(policy_info.get("version") or "").rsplit("/", 1)[-1].casefold()
     if plan not in {"smart", "family", "senior"} or version not in {"v1", "v2"}:
         raise HTTPException(404, "policy_wording_not_available")
-    path = (
-        Path(__file__).resolve().parent.parent
-        / "policies" / plan / version / "wording.pdf"
-    ).resolve()
-    policies_root = (Path(__file__).resolve().parent.parent / "policies").resolve()
+    policies_root = policy_data_dir().resolve()
+    path = (policies_root / plan / version / "wording.pdf").resolve()
     if policies_root not in path.parents or not path.is_file():
         raise HTTPException(404, "policy_wording_not_available")
     return FileResponse(

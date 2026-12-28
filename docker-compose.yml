@@ -15,6 +15,7 @@ services:
       APP_ENV: local
       DATA_REGION: IN
       DATA_DIR: /data
+      POLICIES_DIR: /policies
       PUBLIC_API_BASE_URL: http://127.0.0.1:8000
       EVAL_HOOK_ENABLED: ${EVAL_HOOK_ENABLED:-false}
       EVAL_FILE_BASE_URL: http://127.0.0.1:8765
@@ -41,6 +42,7 @@ services:
       - "${BIND_HOST:-127.0.0.1}:${APP_PORT:-8000}:8000"
     volumes:
       - claims-data:/data
+      - "${POLICIES_HOST_DIR:?Set POLICIES_HOST_DIR in .env to the external policy folder}:/policies"
     healthcheck:
       test:
         - CMD
@@ -51,18 +53,16 @@ services:
       timeout: 5s
       start_period: 20s
       retries: 3
-    depends_on:
-      file-server:
-        condition: service_healthy
     restart: unless-stopped
 
   file-server:
+    profiles: ["evaluation"]
     image: starr-claims-copilot:local
     command: ["python", "scripts/serve_eval_files.py", "--root", "/pack/claims", "--host", "0.0.0.0", "--port", "8765"]
     ports:
       - "127.0.0.1:8765:8765"
     volumes:
-      - ./claims:/pack/claims:ro
+      - "${CLAIMS_HOST_DIR:-./claims}:/pack/claims:ro"
     healthcheck:
       test:
         - CMD

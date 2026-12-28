@@ -21,7 +21,6 @@ RUN pip install --no-cache-dir . \
 
 COPY scripts ./scripts
 COPY config ./config
-COPY policies ./policies
 
 USER 10001:10001
 

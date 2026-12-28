@@ -24,7 +24,7 @@ The app has a React workbench, a FastAPI backend, a background claim worker, a S
 | State | SQLite database at `DATA_DIR/claims.sqlite3`; local document objects under `DATA_DIR/objects/` |
 | Intake | HTTPS/HTTP file URL validation, allowlisted hosts, redirect rejection, pinned destination checks, file-size/type validation, and SHA-256 duplicate handling |
 | OCR | PDFium embedded-text extraction and page rendering, RapidOCR for scanned/weak pages, optional Foundry vision extraction for selected weak pages |
-| Policy | Decimal-based deterministic rules, date-based policy version selection, policy citations, reason codes, and query-first handling when required evidence or policy context is missing |
+| Policy | Decimal-based deterministic rules and date-based version selection; policy data is supplied from an external `POLICIES_DIR` |
 | AI | Optional Azure OpenAI-compatible Microsoft Foundry deployments: `gpt-4.1-mini` for language/vision and `text-embedding-3-small` for optional policy retrieval |
 | Core system | Mock/simulated integration by default; HTTP SOAP mode is configurable with endpoint and credentials |
 | Identity | Local accounts, Argon2id password hashes, role checks, CSRF-protected session actions, session expiry, and login throttling |
@@ -71,6 +71,7 @@ From PowerShell at the repository root, install the Python package and run the A
 
 ```powershell
 python -m pip install -e .
+$env:POLICIES_DIR = "C:\path\to\external\policies"
 $env:SESSION_COOKIE_SECURE = "false"
 $env:ADMIN_USERNAME = "admin"
 $env:ADMIN_BOOTSTRAP_PASSWORD = Read-Host "Choose a unique password of at least 12 characters"
@@ -95,15 +96,16 @@ To enable Azure-backed language and vision features, set `AZURE_OPENAI_ENDPOINT`
 
 ### Run with Docker Compose
 
-The Compose file builds the API and frontend and starts a claim-file server. It publishes ports 8000, 3000, and 8765 by default. The current `frontend/nginx.conf` points at the Azure Container App hostname `star-claims-copilot`; the Compose backend service is named `app`. For local development, use the native Vite guide above, or provide a local Nginx configuration that proxies to `app:8000` before relying on the Compose frontend.
+The Compose file builds the API and frontend. The normal run does not need a claims folder. Set `POLICIES_HOST_DIR` in `.env` to the absolute path of your external policy-data directory; Compose mounts it at `/policies`. The current `frontend/nginx.conf` points at the Azure Container App hostname `star-claims-copilot`; the Compose backend service is named `app`. For local development, use the native Vite guide above, or provide a local Nginx configuration that proxies to `app:8000` before relying on the Compose frontend.
 
 ```powershell
 Copy-Item .env.example .env
 notepad .env
+# Set POLICIES_HOST_DIR to the folder where the policy files were moved.
 docker compose up --build
 ```
 
-Set a unique `ADMIN_BOOTSTRAP_PASSWORD` in `.env` for a new Compose volume. Open [http://127.0.0.1:3000](http://127.0.0.1:3000) after resolving the Nginx target noted above. Stop with `docker compose down`. `docker compose down -v` deletes the SQLite volume and should only be used when that data can be discarded.
+Set a unique `ADMIN_BOOTSTRAP_PASSWORD` in `.env` for a new Compose volume. Without the mounted policy files, claim processing routes to review because no supported policy rules are available. The claims-file server is only started for the optional evaluation profile; set `CLAIMS_HOST_DIR` to an external claims folder and run `docker compose --profile evaluation up --build` to enable it. Open [http://127.0.0.1:3000](http://127.0.0.1:3000) after resolving the Nginx target noted above. Stop with `docker compose down`. `docker compose down -v` deletes the SQLite volume and should only be used when that data can be discarded.
 
 ### Local feature checks
 
@@ -147,7 +149,7 @@ The frontend Nginx configuration currently proxies to `star-claims-copilot`. Cre
 | `star-claims-copilot` | Internal HTTP ingress for same-environment traffic | 8000 | `kumaryar/starr-claims-copilot:<tag>` |
 | `starr-claims-frontend` | External HTTP ingress | 80 | `kumaryar/starr-claims-frontend:<tag>` |
 
-The frontend image needs no environment variables. It proxies `/docs`, `/redoc`, and `/openapi.json` to the backend, so the API reference and schema are available on the frontend Application URL. The backend needs persistent storage mounted at `/data` for SQLite state and uploaded documents. Keep the backend at one replica with this SQLite/local-filesystem design. For multiple backend replicas or production load, move state and documents to shared managed services and use a shared queue before scaling out.
+The frontend image needs no environment variables. It proxies `/docs`, `/redoc`, and `/openapi.json` to the backend, so the API reference and schema are available on the frontend Application URL. Mount the external policy directory at `/policies` and set backend `POLICIES_DIR=/policies`; the backend image does not contain policy files. Without the mount, the app starts but routes claims to review because policy rules are unavailable. The backend also needs persistent storage mounted at `/data` for SQLite state and uploaded documents. Keep the backend at one replica with this SQLite/local-filesystem design. For multiple backend replicas or production load, move state and documents to shared managed services and use a shared queue before scaling out.
 
 Set backend configuration through Container Apps environment variables and secrets:
 
@@ -183,7 +185,7 @@ Check `/healthz` after deployment. Ensure the frontend and backend revisions are
 | --- | --- |
 | `copilot/` | FastAPI routes, worker, OCR pipeline, rules, auth, integrations, tracing, guardrail, agents |
 | `frontend/` | React/Vite workbench, API client, production Nginx config |
-| `policies/` | Policy registry, versioned rules, and cited wording metadata |
+| External policy directory | Registry, versioned rules, and wording data mounted at `POLICIES_DIR` |
 | `soap_mock/` | SOAP mock service implementation and fixtures |
 | `eval/`, `scripts/` | Offline evaluation tools and operational scripts |
 | `tests/` | Automated test suite |

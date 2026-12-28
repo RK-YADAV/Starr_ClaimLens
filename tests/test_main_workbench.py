@@ -448,6 +448,7 @@ def test_policy_pdf_upload_never_overwrites_different_content(tmp_path, monkeypa
     existing = policy_dir / "version.pdf"
     existing.write_bytes(b"%PDF-1.4 original")
     monkeypatch.setattr(main, "__file__", str(fake_repo / "copilot" / "main.py"))
+    monkeypatch.setenv("POLICIES_DIR", str(policy_dir))
     monkeypatch.setenv("DATA_DIR", str(data_dir))
     monkeypatch.setenv("ADMIN_USERNAME", "admin")
     monkeypatch.setenv("ADMIN_BOOTSTRAP_PASSWORD", BOOTSTRAP_PASSWORD)

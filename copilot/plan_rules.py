@@ -14,10 +14,10 @@ from typing import Any
 import yaml
 
 from copilot.models import CalculationStep, ClaimFacts, Decision
+from copilot.policy_paths import policy_data_dir
 from copilot.rules import ClauseRef
 
 CENT = Decimal("0.01")
-POLICIES_ROOT = Path(__file__).resolve().parent.parent / "policies"
 
 
 def _add_months(value: date, months: int) -> date:
@@ -96,7 +96,7 @@ def load_plan(
     root: Path | None = None,
     version: str = "v1",
 ) -> PlanDefinition | None:
-    plan_root = (root or POLICIES_ROOT) / plan
+    plan_root = (root or policy_data_dir()) / plan
     base = plan_root / version
     rules_path = base / "rules.yaml"
     if not rules_path.is_file():
@@ -118,7 +118,7 @@ def load_plan(
     unsupported = _unsupported_policy_fields(data)
     unresolved.extend(f"UNSUPPORTED_RULE_FIELD:{path}" for path in unsupported)
     wording_name = data.get("wording_pdf")
-    source_pdf = base / str(wording_name) if wording_name else (root or POLICIES_ROOT) / f"{plan}_policy_wording.pdf"
+    source_pdf = base / str(wording_name) if wording_name else (root or policy_data_dir()) / f"{plan}_policy_wording.pdf"
     if wording_name and not source_pdf.is_file():
         unresolved.append("POLICY_WORDING_PDF_MISSING")
     indexed_hash = c_data.get("source_sha256") if clauses_path.is_file() else None
@@ -244,7 +244,7 @@ def _unsupported_policy_fields(data: Any, schema: dict[str, Any] | None = None, 
 
 
 def _registry_entries(root: Path | None = None) -> list[dict[str, Any]]:
-    registry_path = (root or POLICIES_ROOT) / "registry.yaml"
+    registry_path = (root or policy_data_dir()) / "registry.yaml"
     if not registry_path.is_file():
         return []
     raw = yaml.safe_load(registry_path.read_text(encoding="utf-8")) or {}

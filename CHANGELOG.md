@@ -6,6 +6,7 @@
 - Added an advisory correctness judge after claim processing and re-evaluation, with an overall score and dimension scores in the claim view and trace. The judge does not change deterministic claim decisions.
 - Added per-page prompt-injection scan findings for uploaded evidence and trace metadata for scan status and available OCR confidence. Document text stays untrusted in AI prompts.
 - Improved calculation-trail rationales so each line explains its own rule and values, and expanded the README and architecture reference for local development and deployment.
+- Made policy data configurable with `POLICIES_DIR`, removed policy files from the backend image, and made the claims-file server an optional Compose evaluation profile.
 
 ## 2026-12-27 — Safety, policy versions, and SOAP integration
 
