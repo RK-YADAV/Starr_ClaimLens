@@ -14,5 +14,5 @@ htmlcov/
 /*.egg-info/
 /Code_Samples_Generated/
 /.vscode/
-/claims
-/policies
+/claims/
+/policies/
