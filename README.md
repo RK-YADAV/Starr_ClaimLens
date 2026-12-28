@@ -128,10 +128,12 @@ The application is split across two container images:
 | `kumaryar/starr-claims-copilot:<tag>` | 8000 | FastAPI, claim worker, database access, OCR and integrations |
 | `kumaryar/starr-claims-frontend:<tag>` | 80 | Built React app and Nginx reverse proxy |
 
+The current published pair is backend `1.0.5` and frontend `1.0.4`. The backend image contains no policy files; mount them at `/policies` and set `POLICIES_DIR=/policies`.
+
 Build and push new tags from the repository root in PowerShell:
 
 ```powershell
-$Tag = "1.0.1"
+$Tag = "1.0.6"
 docker build -t "kumaryar/starr-claims-copilot:$Tag" -f Dockerfile .
 docker push "kumaryar/starr-claims-copilot:$Tag"
 docker build -t "kumaryar/starr-claims-frontend:$Tag" -f frontend/Dockerfile frontend
